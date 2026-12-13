@@ -1,0 +1,2888 @@
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index 12cb0c9..30b5e54 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -119,6 +119,8 @@ pub struct RenderedAccessory {
+    /// `text` as Discord markup with the names it shows, drawn in its place
+    /// under a message.
+    pub markup:     Option<Arc<crate::markup::Prepared>>,
++   /// The user whose voice icon this is, which opens [`crate::voice_card`].
++   pub voice:      Option<u64>,
+ }
+ 
+ /// Where a channel decoration draws in its row.
+@@ -147,6 +149,7 @@ impl RenderedAccessory {
+          side,
+          header: false,
+          markup: None,
++         voice: None,
+       }
+    }
+ 
+@@ -180,6 +183,7 @@ impl RenderedAccessory {
+          text:  piece.text.clone(),
+          color: piece.color,
+          icons: piece.icons.iter().take(8).filter_map(icon_of).collect(),
++         voice: None,
+       }
+    }
+ 
+@@ -188,6 +192,7 @@ impl RenderedAccessory {
+          text:  self.text.clone(),
+          color: self.color,
+          icons: self.icons.clone(),
++         voice: self.voice,
+       }
+    }
+ }
+diff --git a/crates/runtime-desktop/src/edge_scroll.rs b/crates/runtime-desktop/src/edge_scroll.rs
+index 3978ce4..5d6e29e 100644
+--- a/crates/runtime-desktop/src/edge_scroll.rs
++++ b/crates/runtime-desktop/src/edge_scroll.rs
+@@ -49,6 +49,7 @@ struct Edges {
+ }
+ 
+ static EDGES: OnceLock<Edges> = OnceLock::new();
++static MOVES: OnceLock<MouseMove> = OnceLock::new();
+ 
+ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+    let handle = crate::located::get("scroll::scroll_handle", || {
+@@ -57,6 +58,9 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+    let moves = crate::located::get("scroll::mouse_move", || {
+       phoenix_sigs::locate::scroll::mouse_move(ix)
+    });
++   if let Ok(moves) = &moves {
++      let _ = MOVES.set(*moves);
++   }
+    match (handle, moves) {
+       (Ok(handle), Ok(moves)) => {
+          if let Some(left) = moves.left {
+@@ -73,6 +77,40 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+    }
+ }
+ 
++/// Pushes a listener for every pointer move in the window onto `div`, with
++/// `data` as its `self`: `vtbl` is zero-sized, so GPUI never reads or frees it.
++pub fn listen_mouse_move(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtbl) -> bool {
++   let (Some(moves), Some(interactivity)) = (MOVES.get(), crate::modal::interactivity(div)) else {
++      return false;
++   };
++   // SAFETY: `interactivity` is the div's live `Interactivity`, and `push` is
++   // Discord's own `Vec<Box<dyn ..>>::push` for its mouse-move listeners.
++   unsafe {
++      std::mem::transmute::<usize, PushFn>(moves.push)(
++         interactivity.add(moves.listeners).cast::<c_void>(),
++         data,
++         vtbl,
++      );
++   }
++   true
++}
++
++/// Where a mouse-move listener's pointer is, and its element's bounds as
++/// `left, top, width, height`.
++///
++/// # Safety
++/// `event` and `hitbox` are the live ones GPUI handed the listener.
++pub unsafe fn moved(event: *const u8, hitbox: *const u8) -> Option<([f32; 2], [f32; 4])> {
++   let moves = MOVES.get()?;
++   // SAFETY: both are read at the offsets `sigs` decoded.
++   Some(unsafe {
++      (
++         event.add(moves.position).cast::<[f32; 2]>().read_unaligned(),
++         hitbox.add(moves.hitbox_bounds).cast::<[f32; 4]>().read_unaligned(),
++      )
++   })
++}
++
+ /// How near a code box's side a drag starts scrolling it, in pixels.
+ const EDGE: f32 = 24.0;
+ /// Scroll speed in pixels per second: the slowest at the edge, how much
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 3f9fb1e..854f5fa 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -1840,6 +1840,11 @@ pub fn push_raw_button(mut parent: RawDiv, mut btn: RawButton) -> RawDiv {
+ }
+ 
+ /// `div` laid out as a flex row.
++/// A line of text at `weight`, like 600 for semibold.
++pub fn text_weighted(text: &str, color: [f32; 4], px: f32, weight: f32) -> Option<RawDiv> {
++   Builder::new(SYMBOLS.get()?).text_line_weighted(text, color, px, Some(weight))
++}
++
+ pub fn flex(div: RawDiv) -> Option<RawDiv> {
+    Some(chain(SYMBOLS.get()?.div_flex, div))
+ }
+@@ -2084,6 +2089,8 @@ pub struct Piece {
+    pub text:  String,
+    pub color: Option<u32>,
+    pub icons: Vec<Icon>,
++   /// The user whose voice icon this is, which opens [`crate::voice_card`].
++   pub voice: Option<u64>,
+ }
+ 
+ /// An icon a plugin rendered: asset paths from [`crate::icons::register`], one
+@@ -2545,6 +2552,9 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
+             });
+             b.push_any(&mut icons, &mut element);
+          }
++         if let Some(user) = piece.voice {
++            crate::voice_card::attach(&mut icons, user, crate::voice_card::Place::Dms);
++         }
+          row = b.push_div(row, icons);
+       } else if !piece.text.is_empty()
+          && let Some(line) = b.text_line_sized(
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 961b81e..6ff647b 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -40,10 +40,15 @@ use crate::{
+       redraw,
+    },
+    cache::BoundedCache,
++   gpui::{
++      RawAnyElement,
++      RcFnVtbl,
++   },
+    members::{
+       HEADERS,
+       MIN_SNOWFLAKE,
+    },
++   voice_card,
+ };
+ 
+ /// `child_node(node, child) -> node`, `Rc<Node>` handles in and out.
+@@ -94,6 +99,18 @@ struct Nodes {
+    svg_color:  usize,
+    /// Absent where [`header::node_text`] missed, so only icons are drawn.
+    text:       Option<TextFns>,
++   /// Absent where [`header::node_wrap`] missed, so voice icons open no card.
++   wrap:       Option<WrapFns>,
++}
++
++/// `make_mut(&mut node) -> &mut Node`, and `extra(&mut Node) -> &mut Extra`.
++type NodePartFn = unsafe extern "C" fn(*mut c_void) -> *mut u8;
++
++/// How a node draws its element inside one of ours ([`header::NodeWrap`]).
++struct WrapFns {
++   make_mut: NodePartFn,
++   extra:    NodePartFn,
++   slot:     usize,
+ }
+ 
+ struct TextFns {
+@@ -323,6 +340,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+             push_svg:   std::mem::transmute::<usize, PushSvgFn>(svg.push),
+             svg_color:  svg.color,
+             text:       text_fns(ix),
++            wrap:       wrap_fns(ix),
+          },
+          slots: found.sites.iter().map(|site| site.slot).collect(),
+       }
+@@ -376,6 +394,102 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
+    }
+ }
+ 
++/// Where a node keeps the closure wrapping its element, if found.
++#[cfg(x86_desktop)]
++fn wrap_fns(ix: &crate::located::LazyIndex<'_>) -> Option<WrapFns> {
++   let found = crate::located::NODE_WRAP
++      .get(ix)
++      .inspect_err(|err| log::warn!("desktop headers: {err}, voice icons open no card"))
++      .ok()?;
++   // SAFETY: decoded from Discord's own setters, which call both with one
++   // pointer and write through what the second returns.
++   unsafe {
++      Some(WrapFns {
++         make_mut: std::mem::transmute::<usize, NodePartFn>(found.make_mut),
++         extra:    std::mem::transmute::<usize, NodePartFn>(found.extra),
++         slot:     found.slot,
++      })
++   }
++}
++
++#[cfg(not(x86_desktop))]
++const fn wrap_fns(_ix: &crate::located::LazyIndex<'_>) -> Option<WrapFns> {
++   None
++}
++
++static WRAP_VTBL: RcFnVtbl = RcFnVtbl::for_u64(wrap_voice as *const c_void);
++
++/// Discord's `Vec<AnyElement>`.
++#[repr(C)]
++struct HostElements {
++   cap: usize,
++   ptr: *mut RawAnyElement,
++   len: usize,
++}
++
++/// The closure a voice icon's node draws through: `children`, the elements of
++/// what the node holds, go into a div that opens the card. `data` is the
++/// [`voice_card::key`].
++unsafe extern "C" fn wrap_voice(
++   out: *mut RawAnyElement,
++   data: *const u64,
++   children: *mut HostElements,
++   _cx: *mut c_void,
++) -> *mut RawAnyElement {
++   // SAFETY: the vector is handed to this closure by value.
++   let HostElements { cap, ptr, len } = unsafe { children.read() };
++   let drawn = std::panic::catch_unwind(|| {
++      let mut div = crate::gpui::raw_div()?;
++      for index in 0..len {
++         // SAFETY: a live element of the vector, moved into the div.
++         crate::gpui::push_any(&mut div, unsafe { &mut *ptr.add(index) });
++      }
++      // SAFETY: the closure's captured word.
++      voice_card::attach_key(&mut div, unsafe { data.read() });
++      crate::gpui::write_any(div, out);
++      if cap > 0
++         && let Some(dealloc) = crate::discord::host_allocator().1
++      {
++         // SAFETY: the vector's own buffer, whose elements were moved out.
++         unsafe { dealloc(ptr.cast(), cap * size_of::<RawAnyElement>(), 8) };
++      }
++      Some(())
++   });
++   if !matches!(drawn, Ok(Some(()))) {
++      // `out` holds nothing Discord could draw.
++      std::process::abort();
++   }
++   out
++}
++
++/// Has `node` draw `user`'s voice icon so that it opens the card.
++fn wrap_node(
++   wrap: &WrapFns,
++   mut node: *mut c_void,
++   user: u64,
++   place: voice_card::Place,
++) -> *mut c_void {
++   // All [`wrap_voice`] needs, since it has no way back.
++   if !crate::gpui::supports_push_any() || crate::gpui::raw_div().is_none() {
++      return node;
++   }
++   // SAFETY: as Discord's own setters do it: the node's handle made unique, its
++   // extra box, and an `Rc` from Discord's heap moved into the empty slot.
++   unsafe {
++      let part = (wrap.make_mut)((&raw mut node).cast());
++      let slot = (wrap.extra)(part.cast())
++         .add(wrap.slot)
++         .cast::<*const c_void>();
++      if slot.read_unaligned().is_null()
++         && let Some(closure) = crate::gpui::alloc_rc_u64(voice_card::key(user, place))
++      {
++         slot.write_unaligned(closure.cast_const().cast());
++         slot.add(1).write_unaligned((&raw const WRAP_VTBL).cast());
++      }
++   }
++   node
++}
++
+ /// Message id to author id, `0` while the lookup is pending or found nothing.
+ static AUTHORS: LazyLock<RwLock<BoundedCache<u64>>> =
+    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
+@@ -624,6 +738,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+       drawn,
+       header_icon_size(&symbols.nodes),
+       true,
++      voice_card::Place::Headers,
+    )
+ }
+ 
+@@ -647,7 +762,7 @@ pub fn append_to_node(
+    icon_size: f32,
+ ) -> *mut c_void {
+    SYMBOLS.get().map_or(node, |symbols| {
+-      append_drawn(&symbols.nodes, node, drawn, icon_size, false)
++      append_drawn(&symbols.nodes, node, drawn, icon_size, false, voice_card::Place::Members)
+    })
+ }
+ 
+@@ -663,6 +778,7 @@ fn append_drawn(
+    drawn: Vec<RenderedAccessory>,
+    icon_size: f32,
+    pad_icons: bool,
++   place: voice_card::Place,
+ ) -> *mut c_void {
+    // The name keeps its own gap, so only text right after other text needs one.
+    // SVG leaves keep none, so icons right after any text get a space first.
+@@ -699,18 +815,36 @@ fn append_drawn(
+          _ => {
+             after_text = false;
+             after_icons = !item.icons.is_empty();
+-            append_icons(
+-               node,
+-               nodes.svg_new,
+-               nodes.push_svg,
+-               nodes.svg_color,
+-               icon_size,
+-               item
+-                  .icons
+-                  .into_iter()
+-                  .map(|icon| (icon.path(), icon.color))
+-                  .collect(),
+-            )
++            let append = |node| {
++               append_icons(
++                  node,
++                  nodes.svg_new,
++                  nodes.push_svg,
++                  nodes.svg_color,
++                  icon_size,
++                  item
++                     .icons
++                     .iter()
++                     .map(|icon| (icon.path(), icon.color))
++                     .collect(),
++               )
++            };
++            // A voice icon sits in a node of its own, which the card listens on.
++            match (item.voice, &nodes.wrap, &nodes.text) {
++               (Some(user), Some(wrap), Some(fns)) => {
++                  // SAFETY: `node_new` takes nothing, on the render thread
++                  // inside the row's builder.
++                  let icon = append(unsafe { (fns.new)() });
++                  if icon.is_null() {
++                     node
++                  } else {
++                     let icon = wrap_node(wrap, icon, user, place);
++                     // SAFETY: two live handles, as `append_text` adds them.
++                     unsafe { (nodes.child_node)(node, icon) }
++                  }
++               },
++               _ => append(node),
++            }
+          },
+       };
+       if node.is_null() {
+@@ -945,7 +1079,7 @@ pub mod arm64 {
+       icon_size: f32,
+    ) -> *mut c_void {
+       SYMBOLS.get().map_or(node, |symbols| {
+-         append_drawn(&symbols.nodes, node, drawn, icon_size, false)
++         append_drawn(&symbols.nodes, node, drawn, icon_size, false, voice_card::Place::Members)
+       })
+    }
+ 
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 450995f..a100624 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -61,6 +61,7 @@ pub enum Hold {
+    NoMessageFade,
+    CtrlEnterSend,
+    GifPaste,
++   VoiceRoleColors,
+ }
+ 
+ struct Held {
+@@ -95,6 +96,7 @@ impl Hold {
+          Self::NoMessageFade => "message fade",
+          Self::CtrlEnterSend => "message box keys",
+          Self::GifPaste => "GIF picker",
++         Self::VoiceRoleColors => "voice channel names",
+       }
+    }
+ }
+@@ -157,6 +159,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::GifPaste => crate::gif_paste::ready(),
+       #[cfg(not(any(x86_desktop, arm64_desktop)))]
+       Hold::GifPaste => false,
++      #[cfg(all(windows, x86_desktop))]
++      Hold::VoiceRoleColors => crate::voice_names::ready(),
++      #[cfg(not(all(windows, x86_desktop)))]
++      Hold::VoiceRoleColors => false,
+       Hold::QuickReactions(_) => reactions::ready(),
+       Hold::SoundVolume(_) => sound_volume::ready(),
+       Hold::HiddenGift => composer::hide_gift(true),
+@@ -233,6 +239,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::NativeTitlebar
+          | Hold::CtrlEnterSend
+          | Hold::GifPaste
++         | Hold::VoiceRoleColors
+          | Hold::StreamQuality
+          | Hold::SuperReactions
+          | Hold::HiddenCalls
+@@ -279,6 +286,8 @@ fn apply(held: &[Held]) {
+    crate::ctrl_enter::enable(held.iter().any(|entry| entry.hold == Hold::CtrlEnterSend));
+    #[cfg(any(x86_desktop, arm64_desktop))]
+    crate::gif_paste::enable(held.iter().any(|entry| entry.hold == Hold::GifPaste));
++   #[cfg(all(windows, x86_desktop))]
++   crate::voice_names::enable(held.iter().any(|entry| entry.hold == Hold::VoiceRoleColors));
+    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
+    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
+    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
+diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
+index c0ed609..a269594 100644
+--- a/crates/runtime-desktop/src/js/mod.rs
++++ b/crates/runtime-desktop/src/js/mod.rs
+@@ -79,6 +79,8 @@ pub struct Desktop<'js> {
+    pub rail_buttons:     RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.addShortcut` handlers by id and plugin.
+    pub shortcuts:        RefCell<Vec<(u64, String, Shortcut, Function<'js>)>>,
++   /// `phoenix.ui.addVoiceCard` callbacks by id and plugin.
++   pub voice_cards:      RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.addUserPanel` panels by id and plugin.
+    pub user_panels:      RefCell<Vec<(u64, String)>>,
+    /// The presses of those panels' buttons.
+@@ -205,6 +207,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+       });
+ 
+    ui::unload_user_panels(&registry, name);
++   ui::unload_voice_cards(&registry, name);
+    crate::views::remove(None, name);
+ 
+    holds::forget(name);
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index ba31669..b7a1fb7 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -106,6 +106,11 @@ use crate::{
+    },
+    sticker,
+    toolbar,
++   voice_card::{
++      self,
++      Card,
++      Person,
++   },
+ };
+ 
+ #[derive(Clone)]
+@@ -213,6 +218,7 @@ fn parse_rendered(
+          side: Side::Start,
+          header: false,
+          markup: None,
++         voice: None,
+       });
+    }
+    if let Some(obj) = value.as_object() {
+@@ -253,6 +259,7 @@ fn parse_rendered(
+          side: Side::Start,
+          header: false,
+          markup,
++         voice: None,
+       });
+    }
+    None
+@@ -464,9 +471,15 @@ fn evaluate_decorations_in_ctx<'js>(
+             // Member and message header rows draw only the SVG.
+             let web: MayLoad<'_> = &|uri| web_image(ctx, &decoration.plugin, uri);
+             let may_load = if place == Place::Channels { web } else { NO_IMAGES };
++            let voice = place != Place::Channels
++               && val
++                  .as_object()
++                  .and_then(|drawn| drawn.get::<_, Option<bool>>("voice").ok().flatten())
++                  == Some(true);
+             out.extend(parse_rendered(&val, decoration.priority, may_load, None).map(|rendered| {
+                RenderedAccessory {
+                   side: decoration.side,
++                  voice: voice.then_some(user_id),
+                   ..rendered
+                }
+             }));
+@@ -535,6 +548,116 @@ pub fn render_server_tooltip(engine: &Engine, guild_id: u64) -> Vec<Vec<crate::g
+    engine.with(|ctx| evaluate_server_tooltips_in_ctx(&ctx, guild_id))
+ }
+ 
++/// `addVoiceCard`: answers what hovering a user's `voice: true` icon shows.
++fn add_voice_card<'js>(
++   ctx: &Ctx<'js>,
++   plugin: &str,
++   render: Function<'js>,
++) -> rquickjs::Result<Function<'js>> {
++   static NEXT_ID: AtomicU64 = AtomicU64::new(1);
++
++   // A promise job of an unloaded plugin can still get here.
++   if granted(ctx, plugin).is_none() {
++      return noop_handle(ctx);
++   }
++   let registry = ctx
++      .userdata::<Desktop<'js>>()
++      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
++   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
++   registry
++      .voice_cards
++      .borrow_mut()
++      .push((id, plugin.to_owned(), render));
++   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
++      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
++         registry.voice_cards.borrow_mut().retain(|&(held, ..)| held != id);
++         voice_card::clear();
++      }
++   })?;
++   remove.set("update", Function::new(ctx.clone(), voice_card::refresh)?)?;
++   Ok(remove)
++}
++
++/// Drops the voice cards `plugin` answered.
++pub fn unload_voice_cards(registry: &Desktop<'_>, plugin: &str) {
++   let mut cards = registry.voice_cards.borrow_mut();
++   let before = cards.len();
++   cards.retain(|(_, owner, _)| owner != plugin);
++   if cards.len() != before {
++      voice_card::clear();
++   }
++}
++
++/// What the first plugin that knows `user_id` in a voice channel shows.
++pub fn voice_card(engine: &Engine, user_id: u64) -> Option<Card> {
++   engine.with(|ctx| {
++      let renders = ctx.userdata::<Desktop<'_>>()?.voice_cards.borrow().clone();
++      renders.iter().find_map(|(_, plugin, render)| {
++         match render.call::<_, Value<'_>>((user_id.to_string(),)).catch(&ctx) {
++            Ok(card) => parse_card(&ctx, plugin, card.as_object()?),
++            Err(err) => {
++               log::error!("[{plugin}] addVoiceCard: {err}");
++               None
++            },
++         }
++      })
++   })
++}
++
++fn parse_card(ctx: &Ctx<'_>, plugin: &str, card: &Object<'_>) -> Option<Card> {
++   /// Plenty for a card, which has to fit a window.
++   const MAX_PEOPLE: usize = 12;
++   const MAX_FACES: usize = 6;
++   let text = |from: &Object<'_>, key: &str| from.get::<_, Option<String>>(key).ok().flatten();
++   let flag = |from: &Object<'_>, key: &str| {
++      from.get::<_, Option<bool>>(key).ok().flatten() == Some(true)
++   };
++   let image = |uri: Option<String>| uri.filter(|uri| web_image(ctx, plugin, uri));
++   let people = card
++      .get::<_, Option<Array<'_>>>("people")
++      .ok()
++      .flatten()
++      .map_or_else(Vec::new, |people| {
++         people
++            .iter::<Object<'_>>()
++            .filter_map(Result::ok)
++            .take(MAX_PEOPLE)
++            .map(|person| {
++               Person {
++                  name:     text(&person, "name").unwrap_or_default(),
++                  avatar:   image(text(&person, "avatar")),
++                  tag:      text(&person, "tag"),
++                  muted:    flag(&person, "muted"),
++                  deafened: flag(&person, "deafened"),
++                  camera:   flag(&person, "camera"),
++                  live:     text(&person, "live"),
++               }
++            })
++            .collect()
++      });
++   Some(Card {
++      channel: text(card, "channelId")?.parse().ok()?,
++      title: text(card, "title").unwrap_or_default(),
++      subtitle: text(card, "subtitle").unwrap_or_default(),
++      icon: image(text(card, "icon")),
++      letter: text(card, "letter").unwrap_or_default(),
++      hidden: flag(card, "hidden"),
++      here: flag(card, "here"),
++      hint: text(card, "hint").unwrap_or_default(),
++      people,
++      more: text(card, "more"),
++      faces: card
++         .get::<_, Option<Vec<String>>>("faces")
++         .ok()
++         .flatten()
++         .unwrap_or_default()
++         .into_iter()
++         .filter_map(|uri| image(Some(uri)))
++         .take(MAX_FACES)
++         .collect(),
++   })
++}
++
+ /// `addServerTooltip`: rows at the bottom of a server's tooltip.
+ fn add_server_tooltip<'js>(
+    ctx: &Ctx<'js>,
+@@ -2590,6 +2713,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+    for (name, hold) in [
+       ("unlockAvatarViewer", Hold::AvatarViewer),
+       ("unlockStreamQuality", Hold::StreamQuality),
++      ("colorVoiceNames", Hold::VoiceRoleColors),
+    ] {
+       let owner = plugin.to_owned();
+       ui.set(
+@@ -2616,6 +2740,14 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+       )?;
+    }
+ 
++   let card_owner = plugin.to_owned();
++   ui.set(
++      "addVoiceCard",
++      Function::new(ctx.clone(), move |ctx: Ctx<'js>, render: Function<'js>| {
++         add_voice_card(&ctx, &card_owner, render)
++      })?,
++   )?;
++
+    let tooltip_owner = plugin.to_owned();
+    ui.set(
+       "addServerTooltip",
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 3726be4..e65985e 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -111,7 +111,9 @@ mod channel;
+ mod version_info;
+ mod views;
+ #[cfg(any(x86_desktop, arm64_desktop))]
++mod voice_card;
+ mod voice_join;
++#[cfg(all(windows, x86_desktop))] mod voice_names;
+ #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
+ 
+ use std::{
+@@ -541,6 +543,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("gif_paste", || gif_paste::install(&image, &ix));
+    #[cfg(any(x86_desktop, arm64_desktop))]
+    feature("voice_join", || voice_join::install(&image, &ix));
++   #[cfg(all(windows, x86_desktop))]
++   feature("voice_names", || voice_names::install(&image, &ix));
+    feature("stream", || stream::install(&image, &ix));
+    #[cfg(all(target_os = "linux", x86_desktop))]
+    feature("wheel", || wheel::install(&image, &ix));
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index ead4eaf..f84362d 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -421,6 +421,11 @@ pub static HEADER_TEXT: Locator<locate::header::NodeText> =
+       locate::header::node_text(ix, &HEADER.get(ix)?)
+    });
+ #[cfg(x86_desktop)]
++pub static NODE_WRAP: Locator<locate::header::NodeWrap> =
++   Locator::new("header::node_wrap", |ix| {
++      locate::header::node_wrap(ix, &HEADER.get(ix)?, GPUI.get(ix)?.div_into_any)
++   });
++#[cfg(x86_desktop)]
+ pub static NAME_STYLE: Locator<locate::header::NameStyle> =
+    Locator::new("header::name_style", |ix| {
+       locate::header::name_style(ix, &HEADER.get(ix)?)
+@@ -509,6 +514,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+       &HEADER_TEXT,
+       #[cfg(x86_desktop)]
+       &NAME_STYLE,
++      #[cfg(x86_desktop)]
++      &NODE_WRAP,
+       // Reads the server list entry's body, which `server_list` hooks.
+       &FOLDER_GRID,
+    ];
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index e265e0b..e29e48a 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -2464,6 +2464,75 @@ unsafe fn ensure_field_entity(
+    Some(ent)
+ }
+ 
++/// What [`update_trampoline`] runs on the leased entity and the app.
++struct UpdateEnv<'a> {
++   update: &'a mut dyn FnMut(*mut c_void, *mut c_void),
++}
++
++static UPDATE_VTBL: RcFnVtbl = RcFnVtbl::sized(
++   update_trampoline as *const c_void,
++   size_of::<UpdateEnv<'static>>(),
++   align_of::<UpdateEnv<'static>>(),
++);
++
++/// The closure `update_entity_dyn` calls for [`update_entity`].
++unsafe extern "C" fn update_trampoline(
++   env: *mut UpdateEnv<'_>,
++   entity: *mut c_void,
++   _any_vtbl: *const c_void,
++   app: *mut c_void,
++) {
++   let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++      // SAFETY: `env` is on `update_entity`'s frame, which is up the stack.
++      unsafe { ((*env).update)(entity, app) };
++   }));
++}
++
++/// Runs `update` with the entity behind `id` leased (as its `&mut T`) and the
++/// app, as `Entity::update` does. `name` is for Discord's lease panics.
++/// Returns whether it ran, which it does not while the entity is leased.
++///
++/// # Safety
++/// GPUI main thread, with a live `app` and an `id` from it.
++pub unsafe fn update_entity(
++   app: *mut c_void,
++   id: &crate::redraw::EntityId,
++   name: &'static str,
++   mut update: impl FnMut(*mut c_void, *mut c_void),
++) -> bool {
++   let Some(tf) = FIELD_SYM.get() else {
++      return false;
++   };
++   let mut ran = false;
++   let mut run = |entity: *mut c_void, app: *mut c_void| {
++      ran = true;
++      update(entity, app);
++   };
++   let mut env = UpdateEnv { update: &mut run };
++   let [id_lo, id_hi] = id.words();
++   let entity = RawEntity {
++      id_lo,
++      id_hi,
++      rest: [0; 3],
++   };
++   // SAFETY: `app` is live and the id came from it. The update reads only the
++   // handle's id, and calls `update_trampoline` on this frame.
++   unsafe {
++      if field_ptr(app, &entity) as usize <= 1 {
++         return false;
++      }
++      (tf.update_entity_dyn)(
++         app,
++         &raw const entity,
++         name.as_ptr(),
++         name.len(),
++         (&raw mut env).cast::<c_void>(),
++         &raw const UPDATE_VTBL,
++      );
++   }
++   ran
++}
++
+ /// The live `FieldState` behind `entity`, or null.
+ unsafe fn field_ptr(app: *mut c_void, entity: &RawEntity) -> *mut c_void {
+    let Some(tf) = FIELD_SYM.get() else {
+@@ -2819,6 +2888,12 @@ unsafe extern "C" fn overlay_render_detour(
+                push_overlay(sret, notices);
+             }
+          });
++         let _ = std::panic::catch_unwind(|| {
++            // SAFETY: as above.
++            if let Some(card) = unsafe { crate::voice_card::build(window, app) } {
++               push_overlay(sret, card);
++            }
++         });
+       }
+    });
+    out
+diff --git a/crates/runtime-desktop/src/read_state.rs b/crates/runtime-desktop/src/read_state.rs
+index 19b06f6..5d6e60e 100644
+--- a/crates/runtime-desktop/src/read_state.rs
++++ b/crates/runtime-desktop/src/read_state.rs
+@@ -77,6 +77,37 @@ pub unsafe fn observe_workspace(cx: *const c_void) {
+       .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(context);
+ }
+ 
++/// Runs `update` with the main window's `&mut Workspace` and its
++/// `&mut Context<Workspace>`, as a click inside the workspace does. Returns
++/// whether it ran.
++///
++/// # Safety
++///
++/// `app` is the live App on the UI thread, with no update of the workspace on
++/// the stack, like in an event listener.
++pub unsafe fn update_workspace(
++   app: *mut c_void,
++   mut update: impl FnMut(*mut c_void, *mut c_void),
++) -> bool {
++   let held = *WORKSPACE
++      .lock()
++      .unwrap_or_else(std::sync::PoisonError::into_inner);
++   let Some(mut context) = held else {
++      return false;
++   };
++   let id: crate::redraw::EntityId =
++      // SAFETY: the entity id follows the App pointer in the Context.
++      unsafe { (&raw const context[1]).cast::<crate::redraw::EntityId>().read() };
++   // SAFETY: the caller's App, and the id of an entity from its map.
++   unsafe {
++      crate::redraw::is_entity_live(app, &raw const id)
++         && crate::modal::update_entity(app, &id, "Workspace", |workspace, app| {
++            context[0] = app.addr();
++            update(workspace, (&raw mut context).cast());
++         })
++   }
++}
++
+ /// Runs Mark As Read for each of `guilds` on Discord's UI thread, which
+ /// acks them the way the menu row does, and returns once Discord's ack went
+ /// through.
+diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
+index 94f66ae..b261de9 100644
+--- a/crates/runtime-desktop/src/recovery.rs
++++ b/crates/runtime-desktop/src/recovery.rs
+@@ -58,16 +58,13 @@ fn run() {
+       })
+       .collect::<Vec<_>>()
+       .join("\n");
+-   if let managed::Loader::Development(path) = managed::loader() {
+-      let from = path
+-         .as_ref()
+-         .map_or_else(String::new, |path| format!(" ({})", path.display()));
++   if let managed::Loader::Development(_) = managed::loader() {
+       alert(
+          TITLE,
+          &format!(
+-            "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nThis is a \
+-             development build{from}, which Sunbird does not update. Build a newer one, or start \
+-             Discord through the installed Sunbird launcher."
++            "Discord güncellendi, eklentiler bu Discord sürümüyle henüz tam çalışmıyor.\n\nYeni \
++             sürüm çıktı mı diye bak: github.com/lKrypton/sunbird-krypton/releases\nO zamana kadar \
++             Discord'u kendi simgesinden açabilirsin.\n\nSunbird {VERSION}:\n{failed}"
+          ),
+       );
+       return;
+diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
+index 5a7b718..f78eabb 100644
+--- a/crates/runtime-desktop/src/redraw.rs
++++ b/crates/runtime-desktop/src/redraw.rs
+@@ -29,6 +29,13 @@ pub struct EntityId {
+    idx:        u32,
+ }
+ 
++impl EntityId {
++   /// The id's two words, in memory order.
++   pub const fn words(self) -> [u32; 2] {
++      [self.generation, self.idx]
++   }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum Target {
+    Messages,
+diff --git a/crates/runtime-desktop/src/voice_card.rs b/crates/runtime-desktop/src/voice_card.rs
+new file mode 100644
+index 0000000..179174c
+--- /dev/null
++++ b/crates/runtime-desktop/src/voice_card.rs
+@@ -0,0 +1,993 @@
++//! The voice card: hovering a voice icon beside a name shows who is in that
++//! channel, and a double click joins it (`phoenix.ui.addVoiceCard`).
++//!
++//! The plugin that draws the icon marks it with `voice: true` and answers what
++//! the card shows. The icon sits in a div of ours that listens for the pointer,
++//! and the card is drawn on the overlays [`crate::modal`] hooks.
++
++use std::{
++   ffi::c_void,
++   sync::{
++      Arc,
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      mpsc,
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use crate::{
++   gpui::{
++      self,
++      RawDiv,
++      RcFnVtbl,
++      fraction,
++      gpui_px,
++   },
++   modal,
++};
++
++/// What a card shows, in the plugin's own words.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Card {
++   pub channel:  u64,
++   pub title:    String,
++   pub subtitle: String,
++   /// The server's picture, else the letter in its place.
++   pub icon:     Option<String>,
++   pub letter:   String,
++   pub hidden:   bool,
++   /// Nothing to join: already in it, or not allowed in.
++   pub here:     bool,
++   pub hint:     String,
++   pub people:   Vec<Person>,
++   /// What the last row says, beside `faces`, when not everyone fits.
++   pub more:     Option<String>,
++   pub faces:    Vec<String>,
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Person {
++   pub name:     String,
++   pub avatar:   Option<String>,
++   /// A small tag after the name.
++   pub tag:      Option<String>,
++   pub muted:    bool,
++   pub deafened: bool,
++   pub camera:   bool,
++   /// The label of a running stream.
++   pub live:     Option<String>,
++}
++
++/// Where an icon is drawn, which decides the side its card opens on.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Place {
++   Dms     = 0,
++   Members = 1,
++   Headers = 2,
++}
++
++/// User ids stay below this bit until 2090, so the place rides above it.
++const PLACE_SHIFT: u32 = 62;
++const USER: u64 = (1 << PLACE_SHIFT) - 1;
++
++/// An icon under the pointer.
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct Spot {
++   /// The user id and the [`Place`].
++   key:    u64,
++   /// `left, top, width, height`, in logical pixels.
++   bounds: [f32; 4],
++   /// The window's size.
++   window: [f32; 2],
++}
++
++struct Shown {
++   spot:    Spot,
++   card:    Arc<Card>,
++   opened:  Instant,
++   closing: Option<Instant>,
++}
++
++struct State {
++   over:  Option<Spot>,
++   /// Counts hovers, so a wait that a newer one replaced shows nothing.
++   turn:  u64,
++   shown: Option<Shown>,
++}
++
++enum Job {
++   Hover { turn: u64, warm: bool },
++   Refresh,
++}
++
++static STATE: Mutex<State> = Mutex::new(State {
++   over:  None,
++   turn:  0,
++   shown: None,
++});
++
++/// How long the pointer rests on an icon before its card opens.
++const REST: Duration = Duration::from_millis(110);
++const OPEN: Duration = Duration::from_millis(170);
++const CLOSE: Duration = Duration::from_millis(110);
++/// How much later each row arrives than the one above it.
++const STAGGER: Duration = Duration::from_millis(22);
++const WATCH: Duration = Duration::from_millis(120);
++/// How far the pointer may stray off the icon before the watch closes it.
++const SLACK: f32 = 4.0;
++
++const LEFT_BUTTON: u8 = 2;
++/// `gpui::MouseDownEvent`, as [`crate::double_click`] measured it.
++const CLICK_COUNT: usize = 0x8;
++const BUTTON: usize = 0x10;
++
++static MOVE_VTBL: RcFnVtbl = RcFnVtbl::zst(on_move as *const c_void);
++static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(on_press as *const c_void);
++
++fn state() -> MutexGuard<'static, State> {
++   STATE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// `user` and `place` in one word, which listeners carry.
++pub const fn key(user: u64, place: Place) -> u64 {
++   (user & USER) | ((place as u64) << PLACE_SHIFT)
++}
++
++/// Makes `div`, which holds `user`'s voice icon, open the card and join.
++pub fn attach(div: &mut RawDiv, user: u64, place: Place) {
++   attach_key(div, key(user, place));
++}
++
++/// [`attach`] taking a [`key`].
++pub fn attach_key(div: &mut RawDiv, key: u64) {
++   #[cfg(all(windows, x86_desktop))]
++   gpui::hover_background(div, &format!("sunbird-voice-{key:x}"), tint(GREEN, 0.16));
++   gpui::style_div(div, |s| s.lengths(&s.at.corner_radii, gpui_px(5.0)));
++   gpui::pointing(div);
++   let data = key as *mut u8;
++   modal::listen_mouse_down(div, data, &PRESS_VTBL);
++   crate::edge_scroll::listen_mouse_move(div, data, &MOVE_VTBL);
++}
++
++/// Every pointer move in the window reaches every icon's listener.
++unsafe fn on_move(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const u8,
++   window: *const c_void,
++   _app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      if phase != modal::PHASE_CAPTURE {
++         return;
++      }
++      // SAFETY: GPUI passes the live event and the icon's hitbox.
++      let Some(([x, y], bounds)) = (unsafe { crate::edge_scroll::moved(event, hitbox) }) else {
++         return;
++      };
++      let key = data as u64;
++      let inside = within(bounds, x, y, 0.0) && modal::hovered(hitbox.cast(), window);
++      let mut state = state();
++      let same = state
++         .over
++         .is_some_and(|over| over.key == key && over.bounds == bounds);
++      if inside == same {
++         return;
++      }
++      if inside {
++         state.turn += 1;
++         // The window is measured on the worker: asking Windows here would
++         // send it a message while Discord is busy with this one.
++         state.over = Some(Spot {
++            key,
++            bounds,
++            window: [0.0; 2],
++         });
++         let job = Job::Hover {
++            turn: state.turn,
++            warm: state.shown.is_some(),
++         };
++         drop(state);
++         let _ = worker().send(job);
++      } else {
++         leave(state);
++      }
++   });
++}
++
++/// Keeps a press on the icon from opening what lies under it. The second of a
++/// double click joins the channel.
++unsafe fn on_press(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
++         return;
++      }
++      // SAFETY: GPUI passes the live `MouseDownEvent`.
++      let (count, button) = unsafe {
++         (
++            event.add(CLICK_COUNT).cast::<u64>().read_unaligned(),
++            event.add(BUTTON).read(),
++         )
++      };
++      if button != LEFT_BUTTON {
++         return;
++      }
++      // SAFETY: `app` is the live `&mut App` GPUI handed this listener.
++      unsafe { modal::stop_propagation(app) };
++      if count != 2 {
++         return;
++      }
++      let Some(card) = ask(data as u64) else {
++         return;
++      };
++      if card.here {
++         return;
++      }
++      log::info!("voice card: joining {}", card.channel);
++      // SAFETY: the listener's own live `&mut App`, outside the workspace's
++      // render.
++      if !unsafe { crate::voice_join::join(card.channel, app.cast()) } {
++         log::warn!("voice card: could not reach this build's join");
++      }
++      leave(state());
++   });
++}
++
++const fn within([left, top, width, height]: [f32; 4], x: f32, y: f32, slack: f32) -> bool {
++   x >= left - slack && x <= left + width + slack && y >= top - slack && y <= top + height + slack
++}
++
++/// Forgets the hovered icon and fades its card out.
++fn leave(mut state: MutexGuard<'_, State>) {
++   state.over = None;
++   state.turn += 1;
++   let fading = state
++      .shown
++      .as_mut()
++      .is_some_and(|shown| shown.closing.replace(Instant::now()).is_none());
++   drop(state);
++   if fading {
++      modal::refresh_overlays();
++   }
++}
++
++/// Asks the plugin again for the card on screen.
++pub fn refresh() {
++   if state().shown.is_some() {
++      let _ = worker().send(Job::Refresh);
++   }
++}
++
++/// Drops the card once no plugin answers for it.
++pub fn clear() {
++   leave(state());
++}
++
++fn ask(key: u64) -> Option<Card> {
++   let engine = phoenix_runtime::engine()?;
++   crate::js::ui::voice_card(&engine, key & USER)
++}
++
++fn worker() -> &'static mpsc::Sender<Job> {
++   static WORKER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
++   WORKER.get_or_init(|| {
++      let (tx, rx) = mpsc::channel();
++      let _ = std::thread::Builder::new()
++         .name("sunbird-voice-card".to_owned())
++         .spawn(move || {
++            loop {
++               let open = state().shown.as_ref().is_some_and(|shown| shown.closing.is_none());
++               let job = if open {
++                  rx.recv_timeout(WATCH)
++               } else {
++                  rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
++               };
++               let _ = std::panic::catch_unwind(|| {
++                  match job {
++                     Ok(Job::Hover { turn, warm }) => open_card(turn, warm),
++                     Ok(Job::Refresh) => refresh_card(),
++                     Err(_) => watch(),
++                  }
++               });
++               if matches!(job, Err(mpsc::RecvTimeoutError::Disconnected)) {
++                  return;
++               }
++            }
++         });
++      tx
++   })
++}
++
++fn open_card(turn: u64, warm: bool) {
++   if !warm {
++      std::thread::sleep(REST);
++   }
++   let Some(mut spot) = state().over_at(turn) else {
++      return;
++   };
++   if let Some(pointer) = os::pointer() {
++      spot.window = pointer.window;
++   }
++   let card = ask(spot.key);
++   let mut state = state();
++   if state.over_at(turn).is_none() {
++      return;
++   }
++   let Some(card) = card else {
++      leave(state);
++      return;
++   };
++   // A card moving from one icon to the next is already up, so it only slides.
++   let opened = match &state.shown {
++      Some(shown) if shown.closing.is_none_or(|at| at.elapsed() < CLOSE) => {
++         Instant::now().checked_sub(OPEN / 3).unwrap_or_else(Instant::now)
++      },
++      _ => Instant::now(),
++   };
++   state.shown = Some(Shown {
++      spot,
++      card: Arc::new(card),
++      opened,
++      closing: None,
++   });
++   drop(state);
++   modal::refresh_overlays();
++}
++
++fn refresh_card() {
++   let Some(key) = state().shown.as_ref().map(|shown| shown.spot.key) else {
++      return;
++   };
++   let card = ask(key);
++   let mut state = state();
++   let Some(shown) = state.shown.as_mut().filter(|shown| shown.spot.key == key) else {
++      return;
++   };
++   match card {
++      None => leave(state),
++      Some(card) if *shown.card != card => {
++         shown.card = Arc::new(card);
++         drop(state);
++         modal::refresh_overlays();
++      },
++      Some(_) => {},
++   }
++}
++
++/// Closes the card once the pointer is off its icon without a move saying so:
++/// it left the window, or the icon went away.
++fn watch() {
++   let Some(bounds) = state().shown.as_ref().map(|shown| shown.spot.bounds) else {
++      return;
++   };
++   let away = os::pointer().is_none_or(|pointer| {
++      let [x, y] = pointer.at;
++      !within(bounds, x, y, SLACK)
++   });
++   if away && cfg!(windows) {
++      leave(state());
++   }
++}
++
++impl State {
++   fn over_at(&self, turn: u64) -> Option<Spot> {
++      self.over.filter(|_| self.turn == turn)
++   }
++}
++
++// ---------------------------------------------------------------------------
++// Drawing
++// ---------------------------------------------------------------------------
++
++const GREEN: u32 = 0xFF23_A55A;
++const RED: u32 = 0xFFF2_3F43;
++const WHITE: u32 = 0xFFFF_FFFF;
++
++const WIDTH: f32 = 252.0;
++const RADIUS: f32 = 14.0;
++const HEAD: f32 = 60.0;
++const FACE: f32 = 36.0;
++const ROW: f32 = 36.0;
++const LIST_PAD: f32 = 6.0;
++const AVATAR: f32 = 24.0;
++const RING: f32 = 2.0;
++const MORE: f32 = 30.0;
++const FOOT: f32 = 30.0;
++const FOOT_PAD: f32 = 8.0;
++/// The shadow's steps and how far each reaches past the one inside it.
++const SHADOW: [f32; 6] = [0.015, 0.025, 0.035, 0.05, 0.07, 0.09];
++const SHADOW_STEP: f32 = 3.0;
++/// The space between the icon and the card, which the tail fills.
++const GAP: f32 = 10.0;
++const TAIL: f32 = 16.0;
++/// How far the border's copy of the tail sticks out past the tail.
++const TAIL_BORDER: f32 = 1.4;
++const HEAD_TINT: f32 = 0.09;
++const EDGE: f32 = 10.0;
++const SLIDE: f32 = 7.0;
++
++const POSITION_ABSOLUTE: u8 = 1;
++const WHITE_SPACE_NOWRAP: u8 = 1;
++const OVERFLOW_HIDDEN: u8 = 2;
++const ALIGN_CENTER: u8 = 4;
++const JUSTIFY_CENTER: u8 = 4;
++const SEMIBOLD: f32 = 600.0;
++const MEDIUM: f32 = 500.0;
++
++const SPEAKER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg>"#;
++const LOCK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17 9V7A5 5 0 0 0 7 7v2a3 3 0 0 0-3 3v7a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-7a3 3 0 0 0-3-3zM9 7a3 3 0 0 1 6 0v2H9V7z"/></svg>"#;
++const MIC_OFF: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 14c1.66 0 2.99-1.34 2.99-3L15 5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z M3.2 4.6 19.4 20.8 20.8 19.4 4.6 3.2z"/></svg>"#;
++const DEAF: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 1c-4.97 0-9 4.03-9 9v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-3.87 3.13-7 7-7s7 3.13 7 7v2h-4v8h3c1.66 0 3-1.34 3-3v-7c0-4.97-4.03-9-9-9z M3.2 4.6 19.4 20.8 20.8 19.4 4.6 3.2z"/></svg>"#;
++const CAMERA: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 5a3 3 0 0 0-3 3v8a3 3 0 0 0 3 3h9a3 3 0 0 0 3-3V8a3 3 0 0 0-3-3H4zm14 5.2v3.6l3.4 2.9c.65.55 1.6.1 1.6-.76V8.06c0-.86-.95-1.31-1.6-.76L18 10.2z"/></svg>"#;
++const ENTER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M14 3a1 1 0 1 0 0 2h4a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-4a1 1 0 1 0 0 2h4a3 3 0 0 0 3-3V6a3 3 0 0 0-3-3h-4zM9.7 7.3a1 1 0 0 0 0 1.4L12 11H4a1 1 0 1 0 0 2h8l-2.3 2.3a1 1 0 1 0 1.4 1.4l4-4a1 1 0 0 0 0-1.4l-4-4a1 1 0 0 0-1.4 0z"/></svg>"#;
++const CHECK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20.7 5.8a1.2 1.2 0 0 1 0 1.7L10 18.2a1.2 1.2 0 0 1-1.7 0l-5-5A1.2 1.2 0 0 1 5 11.5l4.15 4.15L19 5.8a1.2 1.2 0 0 1 1.7 0z"/></svg>"#;
++const TAIL_LEFT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M16 0v16L8.9 9.2a1.7 1.7 0 0 1 0-2.4z"/></svg>"#;
++const TAIL_RIGHT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0v16l7.1-6.8a1.7 1.7 0 0 0 0-2.4z"/></svg>"#;
++const TAIL_UP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 16h16L9.2 8.9a1.7 1.7 0 0 0-2.4 0z"/></svg>"#;
++const TAIL_DOWN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h16L9.2 7.1a1.7 1.7 0 0 1-2.4 0z"/></svg>"#;
++
++/// The theme's colors a card is drawn in.
++struct Paint {
++   surface: [f32; 4],
++   border:  [f32; 4],
++   text:    [f32; 4],
++   muted:   [f32; 4],
++}
++
++impl Paint {
++   fn live() -> Self {
++      use crate::mana_theme::{
++         SunbirdPalette,
++         color_to_hsla,
++         sunbird_palette,
++      };
++      let pal = sunbird_palette();
++      // Gradient themes make surfaces see-through, and a card lies over text, so
++      // its color is worked out on the darkest one.
++      let base = if pal.bg_code.a > 0x80 { pal.bg_code } else { SunbirdPalette::default().bg_code };
++      let surface = base
++         .with_alpha(0xFF)
++         .mix(pal.bg_surface.with_alpha(0xFF), f32::from(pal.bg_surface.a) / 255.0);
++      Self {
++         surface: color_to_hsla(surface, Some(1.0)),
++         border:  color_to_hsla(pal.border, Some(0.6)),
++         text:    color_to_hsla(pal.text, None),
++         muted:   color_to_hsla(pal.text_muted, None),
++      }
++   }
++}
++
++fn tint(argb: u32, alpha: f32) -> [f32; 4] {
++   let [h, s, l, _] = gpui::argb_to_hsla(argb);
++   [h, s, l, alpha]
++}
++
++const fn faded([h, s, l, a]: [f32; 4], alpha: f32) -> [f32; 4] {
++   [h, s, l, a * alpha]
++}
++
++/// How far into `length` the time since `at` is, 0 to 1.
++fn progress(at: Instant, delay: Duration, length: Duration) -> f32 {
++   let past = at.elapsed().saturating_sub(delay);
++   (past.as_secs_f32() / length.as_secs_f32()).min(1.0)
++}
++
++fn ease_out(t: f32) -> f32 {
++   1.0 - (1.0 - t).powi(3)
++}
++
++#[expect(clippy::cast_precision_loss, reason = "a handful of rows")]
++fn height(card: &Card) -> f32 {
++   let more = if card.more.is_some() { MORE } else { 0.0 };
++   (card.people.len() as f32).mul_add(ROW, HEAD + LIST_PAD * 2.0 + more) + FOOT + FOOT_PAD
++}
++
++/// Where the card goes, its tail and what the tail is drawn from.
++struct Layout {
++   at:    [f32; 2],
++   tail:  [f32; 2],
++   shape: &'static str,
++   /// Which way the card slides in from.
++   from:  [f32; 2],
++}
++
++fn place(spot: &Spot, height: f32) -> Layout {
++   let [left, top, width, tall] = spot.bounds;
++   let [window_w, window_h] = match spot.window {
++      [w, h] if w > 0.0 && h > 0.0 => [w, h],
++      _ => [f32::MAX, f32::MAX],
++   };
++   let middle = [left + width / 2.0, top + tall / 2.0];
++   let keep = |at: f32, size: f32, window: f32| at.min(window - size - EDGE).max(EDGE);
++   let half = TAIL / 2.0;
++   // A tail stays clear of the card's round corners.
++   let clear = RADIUS + half + 1.0;
++   let beside = |x: f32, right: bool| {
++      let y = keep(middle[1] - HEAD / 2.0, height, window_h);
++      let tail_y = middle[1].clamp(y + clear, y + height - clear) - half;
++      Layout {
++         at: [x, y],
++         tail: [if right { x - TAIL + 1.0 } else { x + WIDTH - 1.0 }, tail_y],
++         shape: if right { TAIL_LEFT } else { TAIL_RIGHT },
++         from: [if right { -SLIDE } else { SLIDE }, 0.0],
++      }
++   };
++   let right = left + width + GAP;
++   match spot.key >> PLACE_SHIFT {
++      0 if right + WIDTH + EDGE <= window_w => beside(right, true),
++      // Over the member list it would hide the name, so it opens beside it.
++      1 if left - GAP - WIDTH >= EDGE => beside((left - GAP).min(window_w - 258.0) - WIDTH, false),
++      _ => {
++         let x = keep(middle[0] - WIDTH / 2.0, WIDTH, window_w);
++         let tail_x = middle[0].clamp(x + clear, x + WIDTH - clear) - half;
++         let above = top - GAP - height;
++         if above >= EDGE {
++            Layout {
++               at:    [x, above],
++               tail:  [tail_x, above + height - 1.0],
++               shape: TAIL_DOWN,
++               from:  [0.0, SLIDE],
++            }
++         } else {
++            let y = top + tall + GAP;
++            Layout {
++               at:    [x, y],
++               tail:  [tail_x, y - TAIL + 1.0],
++               shape: TAIL_UP,
++               from:  [0.0, -SLIDE],
++            }
++         }
++      },
++   }
++}
++
++/// The card on screen, or `None` when there is none.
++///
++/// # Safety
++///
++/// Called on the UI thread inside a render, with its live `window` and `app`.
++pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
++   let mut state = state();
++   let shown = state.shown.as_ref()?;
++   let (spot, card) = (shown.spot, Arc::clone(&shown.card));
++   let (opened, closing) = (shown.opened, shown.closing);
++   let leaving = closing.map_or(0.0, |at| progress(at, Duration::ZERO, CLOSE));
++   if leaving >= 1.0 {
++      state.shown = None;
++      return None;
++   }
++   drop(state);
++   let entering = ease_out(progress(opened, Duration::ZERO, OPEN));
++   let rows = u32::try_from(card.people.len() + 2).unwrap_or(0);
++   let moving = closing.is_some() || opened.elapsed() < OPEN + STAGGER * rows;
++
++   let tall = height(&card);
++   let layout = place(&spot, tall);
++   let slide = 1.0 - entering;
++   let [dx, dy] = layout.from.map(|from| from * slide);
++   let paint = Paint::live();
++
++   let mut layer = gpui::raw_div()?;
++   gpui::style_div(&mut layer, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.length(s.at.inset[0], gpui_px(0.0));
++      s.length(s.at.inset[3], gpui_px(0.0));
++      s.float(s.at.opacity, entering * (1.0 - leaving));
++   });
++   let [x, y] = layout.at;
++   let tail = |layer: RawDiv, color: [f32; 4], out: f32| {
++      let [x, y] = layout.tail;
++      let [out_x, out_y] = layout.from.map(|from| from / SLIDE * out);
++      match icon(layout.shape, TAIL, color) {
++         Some(tail) => gpui::push_div(layer, at(tail, x + dx + out_x, y + dy + out_y)),
++         None => layer,
++      }
++   };
++   // Under the card and a little further out, so the border goes around it.
++   layer = tail(layer, paint.border, TAIL_BORDER);
++   layer = gpui::push_div(layer, shadowed(face(&card, &paint, opened)?, x + dx, y + dy)?);
++   // After the card, so it covers the border where they meet.
++   layer = tail(layer, paint.surface, 0.0);
++   if layout.tail[1] + TAIL / 2.0 < layout.at[1] + HEAD {
++      layer = tail(layer, tint(GREEN, HEAD_TINT), 0.0);
++   }
++   if moving {
++      // SAFETY: the render's live window and app, as supplied by the caller.
++      unsafe { modal::request_animation_frame(window, app) };
++   }
++   Some(layer)
++}
++
++fn at(mut div: RawDiv, x: f32, y: f32) -> RawDiv {
++   gpui::style_div(&mut div, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.length(s.at.inset[0], gpui_px(y));
++      s.length(s.at.inset[3], gpui_px(x));
++   });
++   div
++}
++
++/// `card` at `x, y` on a soft shadow: rounded boxes, each a step larger and
++/// fainter than the one inside it.
++#[expect(clippy::cast_precision_loss, reason = "a handful of steps")]
++fn shadowed(card: RawDiv, x: f32, y: f32) -> Option<RawDiv> {
++   let reach = SHADOW.len() as f32 * SHADOW_STEP;
++   let mut inner = card;
++   for (step, alpha) in SHADOW.iter().rev().enumerate() {
++      let mut ring = gpui::raw_div()?;
++      gpui::style_div(&mut ring, |s| {
++         s.lengths(&s.at.padding, gpui_px(SHADOW_STEP));
++         s.lengths(
++            &s.at.corner_radii,
++            gpui_px((step as f32 + 1.0).mul_add(SHADOW_STEP, RADIUS)),
++         );
++         s.solid_background([0.0, 0.0, 0.0, *alpha]);
++      });
++      inner = gpui::push_div(ring, inner);
++   }
++   Some(at(inner, x - reach, y - reach))
++}
++
++/// An SVG `size` pixels wide in a box of its own.
++fn icon(svg: &str, size: f32, color: [f32; 4]) -> Option<RawDiv> {
++   let mut any = gpui::svg_any(crate::icons::register(svg)?, gpui_px(size), color)?;
++   let mut div = gpui::raw_div()?;
++   gpui::style_div(&mut div, |s| s.float(s.at.flex_shrink, 0.0));
++   gpui::push_any(&mut div, &mut any).then_some(div)
++}
++
++/// Text on one line, cut where it runs out of room.
++fn line(text: &str, color: [f32; 4], px: f32, weight: f32) -> Option<RawDiv> {
++   let mut div = gpui::text_weighted(text, color, px, weight)?;
++   gpui::style_div(&mut div, |s| {
++      s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
++      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      s.float(s.at.flex_shrink, 1.0);
++   });
++   Some(div)
++}
++
++/// A row that gives way to its neighbours instead of pushing them out.
++fn yielding(gap: f32) -> Option<RawDiv> {
++   let mut row = gpui::h_row(gap, false)?;
++   gpui::style_div(&mut row, |s| {
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      s.float(s.at.flex_shrink, 1.0);
++      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++   });
++   Some(row)
++}
++
++/// A picture `size` pixels wide over a tile in its place until it loads.
++fn picture(url: Option<&str>, size: f32, radius: f32, tile: [f32; 4]) -> Option<RawDiv> {
++   let mut div = gpui::h_row(0.0, false)?;
++   gpui::style_div(&mut div, |s| {
++      s.lengths(&s.at.size, gpui_px(size));
++      s.lengths(&s.at.corner_radii, gpui_px(radius));
++      s.float(s.at.flex_shrink, 0.0);
++      s.set(s.at.justify_content, JUSTIFY_CENTER);
++      s.solid_background(tile);
++   });
++   if let Some(mut image) = url.and_then(|url| gpui::image_any(url, size, size, radius)) {
++      gpui::push_any(&mut div, &mut image);
++   }
++   Some(div)
++}
++
++/// Everything inside the card's edge.
++fn face(card: &Card, paint: &Paint, opened: Instant) -> Option<RawDiv> {
++   let mut face = gpui::v_stack(0.0)?;
++   gpui::style_div(&mut face, |s| {
++      s.length(s.at.size[0], gpui_px(WIDTH));
++      s.length(s.at.size[1], gpui_px(height(card)));
++      s.lengths(&s.at.corner_radii, gpui_px(RADIUS));
++      s.lengths(&s.at.border_widths, gpui_px(1.0));
++      s.hsla(s.at.border_color, paint.border);
++      s.solid_background(paint.surface);
++   });
++   face = gpui::push_div(face, head(card, paint)?);
++
++   let mut list = gpui::v_stack(0.0)?;
++   gpui::style_div(&mut list, |s| s.pad_xy(LIST_PAD, LIST_PAD));
++   for (index, person) in card.people.iter().enumerate() {
++      let delay = STAGGER * u32::try_from(index).unwrap_or(0);
++      list = gpui::push_div(list, arriving(row(person, paint)?, opened, delay));
++   }
++   if let Some(more) = &card.more {
++      let delay = STAGGER * u32::try_from(card.people.len()).unwrap_or(0);
++      list = gpui::push_div(list, arriving(rest(more, &card.faces, paint)?, opened, delay));
++   }
++   face = gpui::push_div(face, list);
++   Some(gpui::push_div(face, foot(card, paint)?))
++}
++
++/// `row` fading in a moment after the card.
++fn arriving(mut row: RawDiv, opened: Instant, delay: Duration) -> RawDiv {
++   let shown = ease_out(progress(opened, delay, OPEN));
++   gpui::style_div(&mut row, |s| s.float(s.at.opacity, shown));
++   row
++}
++
++/// The server's picture, the channel and how many are in it.
++fn head(card: &Card, paint: &Paint) -> Option<RawDiv> {
++   let mut head = gpui::h_row(10.0, false)?;
++   gpui::style_div(&mut head, |s| {
++      s.length(s.at.size[1], gpui_px(HEAD));
++      s.pad_xy(12.0, 0.0);
++      // The card's own corners, inside its border.
++      s.lengths(&s.at.corner_radii[..2], gpui_px(RADIUS - 1.0));
++      s.solid_background(tint(GREEN, HEAD_TINT));
++   });
++   let mut server = picture(card.icon.as_deref(), FACE, 11.0, tint(GREEN, 0.22))?;
++   if card.icon.is_none() {
++      server = gpui::push_div(server, line(&card.letter, paint.text, 15.0, SEMIBOLD)?);
++   }
++   let mut title = yielding(5.0)?;
++   let (sign, color) = if card.hidden { (LOCK, paint.muted) } else { (SPEAKER, tint(GREEN, 1.0)) };
++   if let Some(sign) = icon(sign, 15.0, color) {
++      title = gpui::push_div(title, sign);
++   }
++   title = gpui::push_div(title, line(&card.title, paint.text, 14.0, SEMIBOLD)?);
++   let mut words = gpui::v_stack(1.0)?;
++   gpui::style_div(&mut words, |s| {
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      s.float(s.at.flex_shrink, 1.0);
++   });
++   words = gpui::push_div(words, title);
++   words = gpui::push_div(words, line(&card.subtitle, paint.muted, 12.0, MEDIUM)?);
++   Some(gpui::push_div(gpui::push_div(head, server), words))
++}
++
++fn row(person: &Person, paint: &Paint) -> Option<RawDiv> {
++   let silent = person.muted || person.deafened;
++   let mut row = gpui::h_row(8.0, true)?;
++   gpui::style_div(&mut row, |s| {
++      s.length(s.at.size[1], gpui_px(ROW));
++      s.pad_xy(6.0, 0.0);
++   });
++
++   // The ring tells an open microphone from a closed one at a glance.
++   let mut ring = gpui::raw_div()?;
++   gpui::style_div(&mut ring, |s| {
++      s.lengths(&s.at.size, gpui_px(RING.mul_add(2.0, AVATAR)));
++      s.lengths(&s.at.corner_radii, gpui_px(AVATAR / 2.0 + RING));
++      s.lengths(&s.at.border_widths, gpui_px(RING));
++      s.float(s.at.flex_shrink, 0.0);
++      s.hsla(
++         s.at.border_color,
++         if silent { faded(paint.muted, 0.28) } else { tint(GREEN, 1.0) },
++      );
++   });
++   ring = gpui::push_div(
++      ring,
++      picture(
++         person.avatar.as_deref(),
++         AVATAR,
++         AVATAR / 2.0,
++         faded(paint.muted, 0.18),
++      )?,
++   );
++
++   let mut who = yielding(8.0)?;
++   who = gpui::push_div(who, ring);
++   let color = if silent { paint.muted } else { paint.text };
++   who = gpui::push_div(who, line(&person.name, color, 14.0, MEDIUM)?);
++   if let Some(tag) = &person.tag {
++      who = gpui::push_div(who, pill(tag, paint.muted, faded(paint.muted, 0.16))?);
++   }
++   row = gpui::push_div(row, who);
++
++   let mut marks = gpui::h_row(5.0, false)?;
++   gpui::style_div(&mut marks, |s| s.float(s.at.flex_shrink, 0.0));
++   if let Some(live) = &person.live {
++      marks = gpui::push_div(marks, pill(live, tint(WHITE, 1.0), tint(RED, 1.0))?);
++   }
++   for (on, svg, color) in [
++      (person.camera, CAMERA, paint.muted),
++      (person.muted, MIC_OFF, tint(RED, 0.95)),
++      (person.deafened, DEAF, tint(RED, 0.95)),
++   ] {
++      if on && let Some(mark) = icon(svg, 15.0, color) {
++         marks = gpui::push_div(marks, mark);
++      }
++   }
++   Some(gpui::push_div(row, marks))
++}
++
++/// A small rounded label.
++fn pill(text: &str, color: [f32; 4], background: [f32; 4]) -> Option<RawDiv> {
++   let mut pill = gpui::text_weighted(text, color, 10.0, SEMIBOLD)?;
++   gpui::style_div(&mut pill, |s| {
++      s.pad_xy(6.0, 1.0);
++      s.lengths(&s.at.corner_radii, gpui_px(8.0));
++      s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
++      s.float(s.at.flex_shrink, 0.0);
++      s.solid_background(background);
++   });
++   Some(pill)
++}
++
++/// Those who did not fit, as overlapping faces and their number.
++fn rest(more: &str, faces: &[String], paint: &Paint) -> Option<RawDiv> {
++   const SMALL: f32 = 18.0;
++   const OVERLAP: f32 = -7.0;
++   let mut row = gpui::h_row(8.0, false)?;
++   gpui::style_div(&mut row, |s| {
++      s.length(s.at.size[1], gpui_px(MORE));
++      s.pad_xy(6.0, 0.0);
++   });
++   let mut stack = gpui::h_row(0.0, false)?;
++   for (index, face) in faces.iter().enumerate() {
++      let mut ring = gpui::raw_div()?;
++      gpui::style_div(&mut ring, |s| {
++         s.lengths(&s.at.size, gpui_px(SMALL + 4.0));
++         s.lengths(&s.at.corner_radii, gpui_px(SMALL / 2.0 + 2.0));
++         s.lengths(&s.at.border_widths, gpui_px(2.0));
++         s.hsla(s.at.border_color, paint.surface);
++         s.solid_background(paint.surface);
++         s.float(s.at.flex_shrink, 0.0);
++         if index > 0 {
++            s.length(s.at.margin[3], gpui_px(OVERLAP));
++         }
++      });
++      let face = picture(Some(face), SMALL, SMALL / 2.0, faded(paint.muted, 0.18))?;
++      stack = gpui::push_div(stack, gpui::push_div(ring, face));
++   }
++   row = gpui::push_div(row, stack);
++   Some(gpui::push_div(row, line(more, paint.muted, 12.0, MEDIUM)?))
++}
++
++/// What a double click does, or that it has nothing left to do.
++fn foot(card: &Card, paint: &Paint) -> Option<RawDiv> {
++   let (svg, color, background) = if card.here {
++      let sign = if card.hidden { LOCK } else { CHECK };
++      (sign, paint.muted, faded(paint.muted, 0.10))
++   } else {
++      (ENTER, tint(GREEN, 1.0), tint(GREEN, 0.13))
++   };
++   let mut button = gpui::h_row(6.0, false)?;
++   gpui::style_div(&mut button, |s| {
++      s.length(s.at.size[0], fraction(1.0));
++      s.length(s.at.size[1], gpui_px(FOOT));
++      s.lengths(&s.at.corner_radii, gpui_px(9.0));
++      s.set(s.at.justify_content, JUSTIFY_CENTER);
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.solid_background(background);
++   });
++   if let Some(mark) = icon(svg, 14.0, color) {
++      button = gpui::push_div(button, mark);
++   }
++   button = gpui::push_div(button, gpui::text_weighted(&card.hint, color, 12.0, SEMIBOLD)?);
++   let mut foot = gpui::raw_div()?;
++   gpui::style_div(&mut foot, |s| {
++      s.lengths(&[s.at.padding[1], s.at.padding[3], s.at.padding[2]], gpui_px(FOOT_PAD));
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   Some(gpui::push_div(foot, button))
++}
++
++mod os {
++   /// The pointer over one of Discord's windows, in its logical pixels.
++   pub struct Pointer {
++      pub at:     [f32; 2],
++      pub window: [f32; 2],
++   }
++
++   #[cfg(not(windows))]
++   pub const fn pointer() -> Option<Pointer> {
++      None
++   }
++
++   #[cfg(windows)]
++   #[repr(C)]
++   #[derive(Clone, Copy, Default)]
++   struct Point {
++      x: i32,
++      y: i32,
++   }
++
++   #[cfg(windows)]
++   #[link(name = "user32")]
++   unsafe extern "system" {
++      fn GetCursorPos(point: *mut Point) -> i32;
++      fn WindowFromPoint(point: Point) -> isize;
++      fn GetAncestor(hwnd: isize, flags: u32) -> isize;
++      fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
++      fn ScreenToClient(hwnd: isize, point: *mut Point) -> i32;
++      fn GetClientRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
++      fn GetDpiForWindow(hwnd: isize) -> u32;
++   }
++
++   #[cfg(windows)]
++   #[expect(clippy::cast_precision_loss, reason = "screen coordinates")]
++   pub fn pointer() -> Option<Pointer> {
++      const GA_ROOT: u32 = 2;
++      let mut point = Point::default();
++      let mut rect = [0i32; 4];
++      let mut pid = 0u32;
++      // SAFETY: Win32 queries into locals, on whatever window is there.
++      let dpi = unsafe {
++         if GetCursorPos(&raw mut point) == 0 {
++            return None;
++         }
++         let hwnd = GetAncestor(WindowFromPoint(point), GA_ROOT);
++         if hwnd == 0 {
++            return None;
++         }
++         GetWindowThreadProcessId(hwnd, &raw mut pid);
++         if pid != std::process::id()
++            || ScreenToClient(hwnd, &raw mut point) == 0
++            || GetClientRect(hwnd, &raw mut rect) == 0
++         {
++            return None;
++         }
++         GetDpiForWindow(hwnd)
++      };
++      let scale = dpi.max(96) as f32 / 96.0;
++      Some(Pointer {
++         at:     [point.x as f32 / scale, point.y as f32 / scale],
++         window: [rect[2] as f32 / scale, rect[3] as f32 / scale],
++      })
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      EDGE,
++      GAP,
++      Place,
++      Spot,
++      WIDTH,
++      place,
++   };
++
++   fn spot(at: Place, left: f32, top: f32) -> Spot {
++      Spot {
++         key:    super::key(42, at),
++         bounds: [left, top, 16.0, 16.0],
++         window: [1200.0, 800.0],
++      }
++   }
++
++   #[test]
++   fn opens_beside_the_dm_list() {
++      let layout = place(&spot(Place::Dms, 200.0, 300.0), 220.0);
++      assert!((layout.at[0] - (216.0 + GAP)).abs() < 0.01);
++   }
++
++   #[test]
++   fn stays_inside_the_window() {
++      for (at, left, top) in [
++         (Place::Dms, 200.0, 790.0),
++         (Place::Members, 1150.0, 780.0),
++         (Place::Headers, 5.0, 400.0),
++         (Place::Headers, 1190.0, 20.0),
++      ] {
++         let [x, y] = place(&spot(at, left, top), 260.0).at;
++         assert!(x >= EDGE && x + WIDTH <= 1200.0 - EDGE + 0.01, "{at:?} x {x}");
++         assert!(y >= EDGE && y + 260.0 <= 800.0, "{at:?} y {y}");
++      }
++   }
++
++   #[test]
++   fn opens_over_a_message_and_under_it_at_the_top() {
++      assert!(place(&spot(Place::Headers, 500.0, 500.0), 220.0).at[1] < 500.0);
++      assert!(place(&spot(Place::Headers, 500.0, 60.0), 220.0).at[1] > 60.0);
++   }
++}
+diff --git a/crates/runtime-desktop/src/voice_join.rs b/crates/runtime-desktop/src/voice_join.rs
+index 1854526..14f0a9f 100644
+--- a/crates/runtime-desktop/src/voice_join.rs
++++ b/crates/runtime-desktop/src/voice_join.rs
+@@ -4,12 +4,15 @@
+ //! connects. They return `()` and own nothing, so skipping one cancels the
+ //! join, and they carry the channel id at `arg1` from 2.0 and at `arg4` before.
+ 
+-use std::sync::{
+-   OnceLock,
+-   atomic::{
+-      AtomicBool,
+-      AtomicUsize,
+-      Ordering,
++use std::{
++   ffi::c_void,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         AtomicUsize,
++         Ordering,
++      },
+    },
+ };
+ 
+@@ -72,6 +75,29 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    log::info!("voice join: hooked {hooked} joins");
+ }
+ 
++/// Joins `channel_id` as a click on it in the sidebar does, and returns
++/// whether this build's join function and the workspace it runs in are known.
++///
++/// # Safety
++///
++/// Called on the UI thread from an event listener, with its live `&mut App`.
++pub unsafe fn join(channel_id: u64, app: *mut c_void) -> bool {
++   // From 2.0: `(&mut Workspace, channel, two flags the sidebar leaves unset,
++   // &mut Context<Workspace>)`.
++   if !ready() || CHANNEL_ARG.load(Ordering::Relaxed) != 1 {
++      return false;
++   }
++   let Ok(channel) = usize::try_from(channel_id) else {
++      return false;
++   };
++   // SAFETY: the caller's live App, outside any update of the workspace.
++   unsafe {
++      crate::read_state::update_workspace(app, |workspace, cx| {
++         run_join(0, [workspace as usize, channel, 0, 0, cx as usize, 0]);
++      })
++   }
++}
++
+ pub fn ready() -> bool {
+    READY.load(Ordering::Acquire)
+ }
+diff --git a/crates/runtime-desktop/src/voice_names.rs b/crates/runtime-desktop/src/voice_names.rs
+new file mode 100644
+index 0000000..5b2ece6
+--- /dev/null
++++ b/crates/runtime-desktop/src/voice_names.rs
+@@ -0,0 +1,305 @@
++//! Names in voice channel rows in the member's role color
++//! (`phoenix.ui.colorVoiceNames`), as chat and the member list draw them.
++//!
++//! Discord's rows look the name up by guild and user but never the role
++//! ([`voice_name`]). The name's leaf is hooked to ask for it through Discord's
++//! own lookup and conversion, so its role color setting and contrast apply,
++//! and the leaf's one text color call then sets it. While the person speaks,
++//! the color leans toward the one Discord would have used.
++
++use std::{
++   cell::Cell,
++   ffi::c_void,
++   ptr,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::voice_name;
++
++use crate::gpui::argb_to_hsla;
++
++/// How far a speaking person's color goes toward Discord's speaking color.
++const SPEAKING: f32 = 0.4;
++
++type Hsla = [f32; 4];
++
++/// `leaf(out, &captures, window, app) -> out`.
++type LeafFn = unsafe extern "C" fn(*mut u64, *const u8, *mut c_void, *mut c_void) -> *mut u64;
++/// `when(out, div, speaking, &rgba) -> out`, moving the div.
++type WhenFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u8, *const u32) -> *mut c_void;
++/// `text_color(out, div, &hsla) -> out`, moving the div.
++type TextFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const Hsla) -> *mut c_void;
++/// `store_of(&handle) -> &Store`.
++type StoreFn = unsafe extern "C" fn(*const u8) -> *const c_void;
++/// `read(&mut guard, &store, &location) -> &mut guard`.
++type ReadFn = unsafe extern "C" fn(*mut Guard, *const c_void, *const c_void) -> *mut Guard;
++/// `release(&mut guard)`.
++type ReleaseFn = unsafe extern "C" fn(*mut Guard);
++/// `tint(&mut color, tag, rgb, app) -> &mut color`.
++type TintFn = unsafe extern "C" fn(*mut NameColor, u32, u32, *mut c_void) -> *mut NameColor;
++
++/// The borrow of the store: a pointer to what holds the value, then what
++/// release needs, three words on builds so far.
++#[repr(C)]
++struct Guard([*const u8; 8]);
++
++/// Rust's `Option<Hsla>`.
++#[repr(C)]
++struct NameColor {
++   tag:  u32,
++   hsla: Hsla,
++}
++
++struct Symbols {
++   leaf:     LeafFn,
++   text:     TextFn,
++   store_of: StoreFn,
++   read:     ReadFn,
++   release:  ReleaseFn,
++   tint:     TintFn,
++   role:     usize,
++   location: usize,
++   value:    usize,
++   guild:    usize,
++   user:     usize,
++   store:    usize,
++}
++
++static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
++static WHEN: OnceLock<WhenFn> = OnceLock::new();
++static READY: AtomicBool = AtomicBool::new(false);
++static ON: AtomicBool = AtomicBool::new(false);
++
++thread_local! {
++   /// The role color of the name whose leaf is drawing.
++   static COLOR: Cell<Option<Hsla>> = const { Cell::new(None) };
++}
++
++/// Hooks the name's leaf and its color call, from [`crate::prepare`].
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::get("voice_name::voice_name", || voice_name::voice_name(ix)) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("voice names: {err}");
++         return;
++      },
++   };
++   // SAFETY: runs before Discord's threads, with the call's own ABI. Without a
++   // color, the detour only forwards.
++   let Some(when) = (unsafe {
++      crate::hook_call::<WhenFn>(image, found.when, when_detour as *const () as usize, "voice names")
++   }) else {
++      return;
++   };
++   let _ = WHEN.set(when);
++   // SAFETY: as above, with the leaf's four pointer arguments.
++   let Some(leaf) = (unsafe {
++      crate::hook::<LeafFn>(image, found.leaf, leaf_detour as *const () as usize, "voice names")
++   }) else {
++      return;
++   };
++   // SAFETY: the locator read these functions' arguments off Discord's calls.
++   let symbols = unsafe {
++      Symbols {
++         leaf,
++         text: std::mem::transmute::<usize, TextFn>(found.text),
++         store_of: std::mem::transmute::<usize, StoreFn>(found.store_of),
++         read: std::mem::transmute::<usize, ReadFn>(found.read),
++         release: std::mem::transmute::<usize, ReleaseFn>(found.release),
++         tint: std::mem::transmute::<usize, TintFn>(found.tint),
++         role: found.role,
++         location: found.location,
++         value: found.value,
++         guild: found.guild,
++         user: found.user,
++         store: found.store,
++      }
++   };
++   let _ = SYMBOLS.set(symbols);
++   READY.store(true, Ordering::Release);
++   log::info!("voice names: hooked the name @ {:#x}", found.leaf);
++}
++
++pub fn ready() -> bool {
++   READY.load(Ordering::Acquire)
++}
++
++/// Colors names while `on`, redrawing the rows on a change.
++pub fn enable(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      crate::channels::redraw_soon();
++   }
++}
++
++unsafe extern "C" fn leaf_detour(
++   out: *mut u64,
++   captures: *const u8,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> *mut u64 {
++   let symbols = SYMBOLS.wait();
++   let color = if ON.load(Ordering::Acquire) {
++      // SAFETY: the leaf's live captures and app, before it borrows either.
++      unsafe { role_color(symbols, captures, app) }
++   } else {
++      None
++   };
++   COLOR.set(color);
++   // SAFETY: forwards the leaf's own arguments.
++   let out = unsafe { (symbols.leaf)(out, captures, window, app) };
++   COLOR.set(None);
++   if let Some(color) = color {
++      // SAFETY: the leaf wrote `out`, whose first word is the key Discord keeps
++      // the painted name under. The color joins it, so a change repaints.
++      unsafe { *out ^= key(color) };
++   }
++   out
++}
++
++unsafe extern "C" fn when_detour(
++   out: *mut c_void,
++   div: *mut c_void,
++   speaking: u8,
++   rgba: *const u32,
++) -> *mut c_void {
++   if let (Some(color), Some(symbols)) = (COLOR.get(), SYMBOLS.get()) {
++      let color = if speaking == 0 {
++         color
++      } else {
++         // SAFETY: the color `when` reads itself while the person speaks.
++         toward(color, unsafe { rgba.read() })
++      };
++      // SAFETY: the setter `when` calls, with the div it was handed to move.
++      return unsafe { (symbols.text)(out, div, &raw const color) };
++   }
++   // SAFETY: forwards the call's own arguments.
++   unsafe { (WHEN.wait())(out, div, speaking, rgba) }
++}
++
++/// The color Discord gives the captured person's name in the captured guild,
++/// `None` outside guilds and for members without a colored role.
++///
++/// # Safety
++///
++/// `captures` are the leaf's, and `app` the app it draws with, with the store
++/// not locked by this thread.
++unsafe fn role_color(symbols: &Symbols, captures: *const u8, app: *mut c_void) -> Option<Hsla> {
++   // SAFETY: the offsets the leaf reads the same fields at.
++   let (in_guild, guild, user) = unsafe {
++      (
++         captures.add(symbols.guild).read() == 1,
++         captures.add(symbols.guild + 8).cast::<u64>().read_unaligned(),
++         captures.add(symbols.user).cast::<u64>().read_unaligned(),
++      )
++   };
++   if !in_guild {
++      return None;
++   }
++   let mut guard = Guard([ptr::null(); 8]);
++   // SAFETY: Discord's own steps in the row around the leaf: the store from its
++   // handle, a read borrow, the lookup in the value, and the borrow's release.
++   let rgb = unsafe {
++      let store = (symbols.store_of)(captures.add(symbols.store));
++      (symbols.read)(&raw mut guard, store, ptr::with_exposed_provenance(symbols.location));
++      let rgb = role_rgb(symbols.role, guard.0[0].add(symbols.value), guild, user);
++      (symbols.release)(&raw mut guard);
++      rgb?
++   };
++   let mut color = NameColor {
++      tag:  0,
++      hsla: [0.0; 4],
++   };
++   // SAFETY: as names in chat are converted, with the app of this render.
++   unsafe { (symbols.tint)(&raw mut color, 1, rgb, app) };
++   (color.tag == 1).then_some(color.hsla)
++}
++
++/// Calls `role(&value, guild, user) -> Option<u32>`, which Rust returns as the
++/// tag in `rax` and the color in `rdx`.
++///
++/// # Safety
++///
++/// `role` is that function and `value` the borrowed store's value.
++unsafe fn role_rgb(role: usize, value: *const u8, guild: u64, user: u64) -> Option<u32> {
++   let tag: u64;
++   let rgb: u64;
++   // SAFETY: a Win64 call with its home space, the stack aligned by `asm!`.
++   unsafe {
++      std::arch::asm!(
++         "sub rsp, 32",
++         "call {role}",
++         "add rsp, 32",
++         role = in(reg) role,
++         inlateout("rcx") value => _,
++         inlateout("rdx") guild => rgb,
++         inlateout("r8") user => _,
++         lateout("rax") tag,
++         clobber_abi("C"),
++      );
++   }
++   #[expect(clippy::cast_possible_truncation, reason = "the color is the low half")]
++   (tag as u32 == 1).then_some(rgb as u32)
++}
++
++/// `color` with its lightness part of the way to that of `rgba`.
++fn toward([h, s, l, a]: Hsla, rgba: u32) -> Hsla {
++   let [.., target, _] = argb_to_hsla(rgba.rotate_right(8));
++   [h, s, (target - l).mul_add(SPEAKING, l), a]
++}
++
++/// The color as bits to mix into a cache key.
++fn key(color: Hsla) -> u64 {
++   color.iter().fold(0, |key: u64, part| {
++      (key.rotate_left(5) ^ u64::from(part.to_bits())).wrapping_mul(0x9E37_79B9_7F4A_7C15)
++   })
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn speaking_brightens_on_dark_and_keeps_the_hue() {
++      let blue = argb_to_hsla(0xFF34_98DB);
++      let [h, s, l, a] = toward(blue, 0xFFFF_FFFF);
++      assert_eq!((h, s, a), (blue[0], blue[1], blue[3]));
++      assert!(l > blue[2] && l < 1.0);
++      let [.., dark, _] = toward(blue, 0x0000_00FF);
++      assert!(dark < blue[2]);
++   }
++
++   #[test]
++   fn keys_tell_colors_apart() {
++      let red = argb_to_hsla(0xFFE7_4C3C);
++      assert_eq!(key(red), key(red));
++      assert_ne!(key(red), key(argb_to_hsla(0xFF2E_CC71)));
++      assert_ne!(key(red), 0);
++   }
++
++   #[test]
++   fn reads_both_registers_of_an_option() {
++      #[unsafe(naked)]
++      unsafe extern "C" fn sum() {
++         // Option::Some(guild + user + *value), as Rust returns it.
++         std::arch::naked_asm!("mov rcx, [rcx]", "add rdx, r8", "add rdx, rcx", "mov eax, 1", "ret");
++      }
++      #[unsafe(naked)]
++      unsafe extern "C" fn none() {
++         std::arch::naked_asm!("xor eax, eax", "ret");
++      }
++      let value = 5_u64;
++      let value = (&raw const value).cast::<u8>();
++      // SAFETY: two functions of the shape `role_rgb` calls.
++      unsafe {
++         assert_eq!(role_rgb(sum as *const () as usize, value, 10, 20), Some(35));
++         assert_eq!(role_rgb(none as *const () as usize, value, 10, 20), None);
++      }
++   }
++}
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 25a10ed..d73f456 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1773,6 +1773,9 @@ declare namespace Phoenix {
+     /// Unlocks Go Live's Nitro and boost tiers (HD, 1080p, 1440p, Source, 60 FPS) until the
+     /// returned function runs. A no-op on mobile and where the checks could not be hooked.
+     unlockStreamQuality?(): Remover;
++    /// Draws names in voice channel rows in the member's role color, as chat does, until the
++    /// returned function runs. Follows Discord's role color setting. Available on Windows.
++    colorVoiceNames?(): Remover;
+     /// Collapses the channel sidebar to the server rail until the returned function runs, the
+     /// way Discord's member list toggle hides members. The width the user dragged it to comes
+     /// back on restore. Available on Desktop Phoenix builds with a recognized sidebar.
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 721ec37..c15c42b 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -113,6 +113,8 @@ pub mod views;
+ #[cfg(desktop_locators)]
+ pub mod voice_join;
+ #[cfg(desktop_locators)]
++pub mod voice_name;
++#[cfg(desktop_locators)]
+ pub mod titlebar;
+ #[cfg(desktop_locators)]
+ pub mod tokio;
+@@ -690,6 +692,19 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "node wrap",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
++            return Ok("unsupported desktop target".to_owned());
++         }
++         let found = header::message_header(ix)?;
++         let div_into_any = gpui::gpui(ix)?.div_into_any;
++         header::node_wrap(ix, &found, div_into_any).map(|found| format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "composer gift",
+       families: DESKTOP,
+@@ -804,6 +819,17 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "voice name",
++      families: DESKTOP,
++      run:      |ix| {
++         if ix.isa != (crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("unsupported desktop target".to_owned());
++         }
++         voice_name::voice_name(ix).map(|found| format!("{found:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "stay after forward",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
+index 087bccc..63fc09b 100644
+--- a/crates/sigs/src/locate/header.rs
++++ b/crates/sigs/src/locate/header.rs
+@@ -953,6 +953,115 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
+    Ok(NodeText { new, color, push })
+ }
+ 
++/// How a node draws its children in an element of its own: a closure
++/// `(out, &self, Vec<AnyElement>, ..) -> out` kept in the node's extra box.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
++pub struct NodeWrap {
++   /// `make_mut(&mut node) -> &mut Node`, copying a shared node first.
++   pub make_mut: usize,
++   /// `extra(&mut Node) -> &mut Extra`, making the box where there is none.
++   pub extra:    usize,
++   /// `Extra` offset of its `Option<Rc<dyn Fn>>`, the pointer then the vtable.
++   pub slot:     usize,
++}
++
++/// Locates [`NodeWrap`]: the node setters that call `make_mut`, then `extra`,
++/// then store a closure whose call ends in `Div::into_any_element`. Node
++/// children are pushed through `make_mut` too, so the search starts there.
++pub fn node_wrap(
++   ix: &Index<'_>,
++   header: &MessageHeader,
++   div_into_any: usize,
++) -> Found<NodeWrap> {
++   const HEAD: usize = 24;
++   /// `make_mut` has thousands of callers, allocators far more.
++   const CALLERS: std::ops::RangeInclusive<usize> = 50..=12_000;
++   /// Setters that must agree before the slot is trusted.
++   const AGREE: usize = 3;
++   let Some(kind_arg) = ix.isa.arg(2) else {
++      return Err("no argument registers".to_owned());
++   };
++   let child_node = ix.func(header.child_node)?;
++   let push_child = child_node.call(0)?;
++   let mut head = child_node.flat_steps();
++   head.truncate(HEAD);
++   let kind = passed_kind(ix, &head, push_child.start, kind_arg)
++      .ok_or("child_node passes no node kind")?;
++   let mut votes = std::collections::HashMap::<NodeWrap, usize>::new();
++   for make_mut in ix.func(kind)?.calls() {
++      let Ok(callee) = ix.func(make_mut) else {
++         continue;
++      };
++      let callers = callee.callers();
++      if !CALLERS.contains(&callers.len()) {
++         continue;
++      }
++      for setter in callers.iter() {
++         if let Some(found) = wrap_set_by(ix, setter, make_mut, div_into_any) {
++            *votes.entry(found).or_default() += 1;
++         }
++      }
++   }
++   let most = votes.values().copied().max().unwrap_or(0);
++   let found = votes
++      .into_iter()
++      .filter(|&(_, count)| count == most && count >= AGREE)
++      .map(|(found, _)| found)
++      .collect::<Vec<_>>();
++   one("node wrap", &found)
++}
++
++/// The [`NodeWrap`] `setter` stores a closure through, if it does.
++fn wrap_set_by(
++   ix: &Index<'_>,
++   setter: &Func<'_>,
++   make_mut: usize,
++   div_into_any: usize,
++) -> Option<NodeWrap> {
++   /// A vtable's `call`, after drop, size, align, `call_once` and `call_mut`.
++   const CALL: usize = 0x28;
++   let steps = setter.flat_steps();
++   let at = steps.iter().position(|step| step.op == Op::Call(make_mut))?;
++   let extra = steps[at + 1..].iter().find_map(|step| {
++      match step.op {
++         Op::Call(callee) => Some(callee),
++         _ => None,
++      }
++   })?;
++   steps
++      .iter()
++      .zip(regs_of(ix, &steps))
++      .skip(at)
++      .find_map(|(step, regs)| {
++         let Op::Store {
++            value: Value::Reg(value),
++            base,
++            offset,
++            size: 8,
++         } = step.op
++         else {
++            return None;
++         };
++         let Val::Addr(vtable) = regs[usize::from(value)] else {
++            return None;
++         };
++         let slot = usize::try_from(offset).ok()?.checked_sub(8)?;
++         if slot == 0 || matches!(regs[usize::from(base)], Val::Stack(_)) {
++            return None;
++         }
++         let call = ix.image.read_usize(vtable + CALL)?;
++         let wraps = ix.image.is_code(call)
++            && ix.func(call).ok()?.flat_steps().iter().any(|step| {
++               matches!(step.op, Op::Call(to) | Op::Jump(to) if to == div_into_any)
++            });
++         wraps.then_some(NodeWrap {
++            make_mut,
++            extra,
++            slot,
++         })
++      })
++}
++
+ /// Whether node kinds `first` and `second` are copies of one function. arm64
+ /// copies outline different instructions, so there they match when they
+ /// make the same calls before returning.
+diff --git a/crates/sigs/src/locate/voice_name.rs b/crates/sigs/src/locate/voice_name.rs
+new file mode 100644
+index 0000000..1524ada
+--- /dev/null
++++ b/crates/sigs/src/locate/voice_name.rs
+@@ -0,0 +1,388 @@
++//! A person's name in a voice channel's rows, and Discord's own lookup of a
++//! member's role color, which those rows never ask for.
++//!
++//! The row hands the name to a leaf closure `(out, &captures, window, app)`,
++//! which looks the name up by the guild and user it captured and, while the
++//! person speaks, sets the text color with `when(out, div, speaking, &rgba)`.
++
++use std::collections::HashMap;
++
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Op,
++      Reg,
++      Step,
++      Value,
++      flow,
++   },
++};
++
++/// Loaded together by the name's leaf only.
++const LEAF: [&[u8]; 2] = [b"vu-tag", b"voice-user-name"];
++/// The row building the leaf, which also borrows the store.
++const ROW: &[u8] = b"voice-user-name-leaf";
++/// A function that shows a name in its role color.
++const COLORED: &[u8] = b"forum-post-author-ix";
++/// Where the borrowed store's value starts.
++const VALUE: isize = 0x10;
++/// Callers that have to agree on the role lookup.
++const AGREE: usize = 3;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct VoiceName {
++   /// `leaf(out, &captures, window, app) -> out`, `out` starting with the key
++   /// its paint is cached under.
++   pub leaf:     usize,
++   /// Captures offset of the `Option<u64>` guild id, the tag first.
++   pub guild:    usize,
++   /// Captures offset of the user id.
++   pub user:     usize,
++   /// Captures offset of the handle [`VoiceName::store_of`] takes.
++   pub store:    usize,
++   /// `store_of(&handle) -> &Store`.
++   pub store_of: usize,
++   /// The leaf's call of `when(out, div, speaking, &rgba) -> out`.
++   pub when:     usize,
++   /// `text_color(out, div, &Hsla) -> out`.
++   pub text:     usize,
++   /// `read(&mut guard, &Store, &Location)`, the guard's first word pointing
++   /// [`VoiceName::value`] bytes before the value.
++   pub read:     usize,
++   pub location: usize,
++   pub value:    usize,
++   /// `release(&mut guard)`.
++   pub release:  usize,
++   /// `role_color(&value, guild, user) -> Option<u32>`, in two registers.
++   pub role:     usize,
++   /// `tint(&mut Option<Hsla>, tag, rgb, app)`, `None` where the user has role
++   /// colors off names.
++   pub tint:     usize,
++}
++
++/// What a register or stack slot holds, as far as a straight walk can tell.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++enum Held {
++   #[default]
++   Unknown,
++   /// An argument, some bytes on.
++   Arg(usize, isize),
++   /// `size` bytes loaded from an argument's field.
++   Field(usize, isize, u8),
++   /// The first or second register a call to this function returned.
++   Returned(usize, u8),
++   /// The stack pointer at entry plus this.
++   Stack(isize),
++   /// The word in a stack slot, some bytes on.
++   Slot(isize, isize),
++   Addr(usize),
++}
++
++impl Held {
++   const fn offset(self, by: isize) -> Self {
++      match self {
++         Self::Arg(arg, at) => Self::Arg(arg, at + by),
++         Self::Stack(at) => Self::Stack(at + by),
++         Self::Slot(slot, at) => Self::Slot(slot, at + by),
++         _ => Self::Unknown,
++      }
++   }
++}
++
++/// A call, with what its first five arguments hold.
++struct Call {
++   site:   usize,
++   callee: usize,
++   args:   [Held; 5],
++   /// What the slot the fourth argument points at holds.
++   fourth: Held,
++}
++
++/// The direct calls of `steps` in order.
++fn calls(isa: Isa, steps: &[Step]) -> Vec<Call> {
++   let sp = usize::from(isa.sp());
++   let arg = |n: usize| isa.arg(n).map(usize::from);
++   let mut regs = [Held::Unknown; 32];
++   for n in 0..4 {
++      if let Some(reg) = arg(n) {
++         regs[reg] = Held::Arg(n, 0);
++      }
++   }
++   regs[sp] = Held::Stack(0);
++   let mut slots = HashMap::<isize, Held>::new();
++   let mut found = Vec::new();
++   for step in steps {
++      let before = regs;
++      let of = |reg: Reg| before[usize::from(reg)];
++      for (reg, held) in regs.iter_mut().enumerate() {
++         if step.writes & 1 << reg != 0 {
++            *held = Held::Unknown;
++         }
++      }
++      match step.op {
++         Op::Addr { reg, target } => regs[usize::from(reg)] = Held::Addr(target),
++         Op::Move { dst, src } => regs[usize::from(dst)] = of(src),
++         Op::Offset { reg, base, offset } => regs[usize::from(reg)] = of(base).offset(offset),
++         Op::Load {
++            reg,
++            base,
++            offset,
++            size,
++         } => {
++            regs[usize::from(reg)] = match of(base) {
++               Held::Arg(arg, at) => Held::Field(arg, at + offset, size),
++               Held::Stack(at) => {
++                  let at = at + offset;
++                  slots.get(&at).copied().unwrap_or(Held::Slot(at, 0))
++               },
++               _ => Held::Unknown,
++            };
++         },
++         Op::Store {
++            value,
++            base,
++            offset,
++            ..
++         } => {
++            if let Held::Stack(at) = of(base) {
++               let held = match value {
++                  Value::Reg(reg) => of(reg),
++                  Value::Imm(_) => Held::Unknown,
++               };
++               if held == Held::Unknown {
++                  slots.remove(&(at + offset));
++               } else {
++                  slots.insert(at + offset, held);
++               }
++            }
++         },
++         Op::Call(callee) => {
++            let at = |n: usize| arg(n).map_or(Held::Unknown, |reg| before[reg]);
++            let slot = |at: isize| slots.get(&at).copied().unwrap_or_default();
++            // Win64 callers keep 32 bytes of home space under the fifth.
++            let fifth = if let Held::Stack(at) = before[sp] { slot(at + 0x20) } else { Held::Unknown };
++            let fourth = if let Held::Stack(at) = at(3) { slot(at) } else { Held::Unknown };
++            found.push(Call {
++               site: step.at,
++               callee,
++               args: [at(0), at(1), at(2), at(3), fifth],
++               fourth,
++            });
++            // The callee may write what it was pointed at.
++            for n in 0..4 {
++               if let Held::Stack(at) = at(n) {
++                  slots.remove(&at);
++               }
++            }
++         },
++         _ => {},
++      }
++      if flow::calls(step) {
++         for (reg, held) in regs.iter_mut().enumerate() {
++            if isa.caller_saved() & 1 << reg != 0 {
++               *held = Held::Unknown;
++            }
++         }
++         if let Op::Call(callee) = step.op {
++            regs[usize::from(isa.ret())] = Held::Returned(callee, 0);
++            if let Some(second) = arg(1) {
++               regs[second] = Held::Returned(callee, 1);
++            }
++         }
++      }
++      if let Some((reg, by)) = step.writeback {
++         regs[usize::from(reg)] = before[usize::from(reg)].offset(by);
++      }
++   }
++   found
++}
++
++/// Locates [`VoiceName`] on Windows x86-64.
++pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
++   if ix.isa != (Isa::X86_64 { win64: true }) {
++      return Err("voice names are only read on Windows x86-64".to_owned());
++   }
++   let calls_of = |func: &Func<'_>| calls(ix.isa, &func.steps());
++
++   let leaf = ix
++      .literal(LEAF[0])
++      .and(&ix.literal(LEAF[1]))
++      .one("voice name leaf")?;
++   let drawn = calls_of(&leaf);
++   let (named, store_of, guild, user) = drawn
++      .iter()
++      .enumerate()
++      .find_map(|(index, call)| {
++         match call.args {
++            [
++               Held::Stack(_),
++               Held::Returned(store_of, 0),
++               Held::Field(1, tag, 8),
++               Held::Field(1, id, 8),
++               Held::Field(1, user, 8),
++            ] if id == tag + 8 => Some((index, store_of, tag, user)),
++            _ => None,
++         }
++      })
++      .ok_or("the voice name leaf looks no name up")?;
++   let store = drawn[..named]
++      .iter()
++      .rev()
++      .find(|call| call.callee == store_of)
++      .and_then(|call| if let Held::Arg(1, at) = call.args[0] { Some(at) } else { None })
++      .ok_or("the voice name's store does not come from its captures")?;
++
++   let mut colored = drawn.iter().filter(|call| {
++      matches!(call.args[..4], [
++         Held::Stack(_),
++         Held::Stack(_),
++         _,
++         Held::Stack(_)
++      ]) && matches!(call.fourth, Held::Field(1, _, 4))
++   });
++   let (Some(when), None) = (colored.next(), colored.next()) else {
++      return Err("the voice name leaf has no one speaking color".to_owned());
++   };
++   let text = text_color(ix, when.callee)?;
++
++   let row = ix.literal(ROW).one("voice row")?;
++   let (read, location, release) = borrow(ix, &calls_of(&row), store_of)?;
++   let (role, tint) = role_color(ix)?;
++
++   let offset = |at: isize| usize::try_from(at).map_err(|_| "a negative captures offset".to_owned());
++   Ok(VoiceName {
++      leaf: leaf.start,
++      guild: offset(guild)?,
++      user: offset(user)?,
++      store: offset(store)?,
++      store_of,
++      when: when.site,
++      text,
++      read,
++      location,
++      value: offset(VALUE)?,
++      release,
++      role,
++      tint,
++   })
++}
++
++/// `text_color(out, div, &Hsla)`, the last thing `when` reaches: `when` tests
++/// its bool, loads the `u32`, and hands it to the setter that converts it.
++fn text_color(ix: &Index<'_>, when: usize) -> Found<usize> {
++   const THUNKS: usize = 3;
++   let third = ix.isa.arg(2).ok_or("no third argument register")?;
++   let fourth = ix.isa.arg(3).ok_or("no fourth argument register")?;
++   let mut func = ix.func(when)?;
++   for _ in 0..THUNKS {
++      let loads = func.steps().iter().any(|step| {
++         matches!(step.op, Op::Load { reg, base, offset: 0, size: 4 } if reg == third && base == fourth)
++      });
++      if loads {
++         let convert = func.call(0)?;
++         return calls(ix.isa, &convert.steps())
++            .last()
++            .filter(|call| {
++               matches!(call.args[..3], [
++                  Held::Arg(0, 0),
++                  Held::Stack(_),
++                  Held::Stack(_)
++               ])
++            })
++            .map(|call| call.callee)
++            .ok_or_else(|| "the voice name's color setter hands no color on".to_owned());
++      }
++      func = func.call(0)?;
++   }
++   Err("the voice name's speaking color is never read".to_owned())
++}
++
++/// How the row borrows the store: the call taking the store and a panic
++/// location, and the one dropping its guard after the value was used.
++fn borrow(ix: &Index<'_>, row: &[Call], store_of: usize) -> Found<(usize, usize, usize)> {
++   let (index, guard, location) = row
++      .iter()
++      .enumerate()
++      .find_map(|(index, call)| {
++         match call.args[..3] {
++            [
++               Held::Stack(guard),
++               Held::Returned(from, 0),
++               Held::Addr(location),
++            ] if from == store_of && ix.location_at(location).is_some() => {
++               Some((index, guard, location))
++            },
++            _ => None,
++         }
++      })
++      .ok_or("the voice row borrows no store")?;
++   let after = &row[index + 1..];
++   let dropped = after
++      .iter()
++      .position(|call| call.args[0] == Held::Stack(guard))
++      .ok_or("the voice row keeps its store borrowed")?;
++   if !after[..dropped]
++      .iter()
++      .any(|call| call.args.contains(&Held::Slot(guard, VALUE)))
++   {
++      return Err("the voice row never reads the borrowed store".to_owned());
++   }
++   Ok((row[index].callee, location, after[dropped].callee))
++}
++
++/// The color conversion a colored name goes through, and the lookup most of
++/// its callers hand it straight from.
++fn role_color(ix: &Index<'_>) -> Found<(usize, usize)> {
++   let author = ix.literal(COLORED).one("forum post author")?;
++   // The dot next to names takes the same arguments, after the name.
++   let tint = calls(ix.isa, &author.steps())
++      .into_iter()
++      .find_map(|call| {
++         match call.args[..3] {
++            [
++               Held::Stack(_),
++               Held::Field(from, tag, 4),
++               Held::Field(same, rgb, 4),
++            ] if from == same && rgb == tag + 4 => Some(call.callee),
++            _ => None,
++         }
++      })
++      .ok_or("the forum post author has no role color")?;
++   if !ix.func(tint)?.calls().iter().any(|&inner| {
++      ix.func(inner).is_ok_and(|inner| {
++         // Colors on names are the setting's first choice.
++         inner.steps().iter().any(|step| {
++            matches!(step.op, Op::CmpMem {
++               offset: 8,
++               size: 1,
++               value: 0,
++               ..
++            })
++         })
++      })
++   }) {
++      return Err("the role color conversion does not check the setting".to_owned());
++   }
++
++   let mut lookups = HashMap::<usize, usize>::new();
++   for caller in ix.func(tint)?.callers().iter() {
++      for call in calls(ix.isa, &caller.steps()) {
++         if call.callee == tint
++            && let [_, Held::Returned(tag, 0), Held::Returned(rgb, 1), ..] = call.args
++            && tag == rgb
++         {
++            *lookups.entry(tag).or_default() += 1;
++         }
++      }
++   }
++   let role = lookups
++      .iter()
++      .filter(|&(_, &count)| count >= AGREE)
++      .max_by_key(|&(_, &count)| count)
++      .map(|(&role, _)| role)
++      .ok_or_else(|| format!("no role color lookup stands out in {lookups:x?}"))?;
++   Ok((role, tint))
++}
+diff --git a/crates/ui-desktop/src/windows.rs b/crates/ui-desktop/src/windows.rs
+index 09c7f51..8d79c58 100644
+--- a/crates/ui-desktop/src/windows.rs
++++ b/crates/ui-desktop/src/windows.rs
+@@ -977,11 +977,37 @@ fn launcher() -> Option<PathBuf> {
+    })
+ }
+ 
++/// The loader this Discord was started with, quoted after a space, when the
++/// launcher was handed one. Without it a saved command would start the
++/// official loader.
++fn loader_arg() -> String {
++   std::env::var_os("SUNBIRD_RESTART_ARGS")
++      .and_then(|args| quoted_loader(&args.to_string_lossy()))
++      .unwrap_or_default()
++}
++
++/// The quoted loader in `SUNBIRD_RESTART_ARGS`, which the launcher fills with
++/// a verbatim path.
++fn quoted_loader(args: &str) -> Option<String> {
++   let (path, _) = args.split_once('"')?.1.split_once('"')?;
++   let path = path
++      .strip_prefix(r"\\?\")
++      .filter(|path| !path.starts_with("UNC"))
++      .unwrap_or(path);
++   Some(format!(" \"{path}\""))
++}
++
+ fn set_autostart(mode: Autostart) -> Result<(), Error> {
++   let loader = loader_arg();
+    let command = match mode {
+       Autostart::Disabled => None,
+-      Autostart::Normal => Some(run_command(&installed_launcher()?, "")),
+-      Autostart::Minimized => Some(run_command(&installed_launcher()?, " -- --start-minimized")),
++      Autostart::Normal => Some(run_command(&installed_launcher()?, &loader)),
++      Autostart::Minimized => {
++         Some(run_command(
++            &installed_launcher()?,
++            &format!("{loader} -- --start-minimized"),
++         ))
++      },
+    };
+    write_units(RUN_KEY, RUN_VALUE, command.as_deref())
+ }
+@@ -991,7 +1017,11 @@ fn set_autostart(mode: Autostart) -> Result<(), Error> {
+ /// is closed would open it without Sunbird. Registrations naming another exe,
+ /// like the Electron client's, stay untouched.
+ fn claim_links() -> Result<(), Error> {
+-   let command = format!("\"{}\" -- --url -- \"%1\"", installed_launcher()?.display());
++   let command = format!(
++      "\"{}\"{} -- --url -- \"%1\"",
++      installed_launcher()?.display(),
++      loader_arg()
++   );
+    let phoenix = phoenix_exe()?;
+    let watched = open_key(PROTOCOL_KEY, KEY_NOTIFY)?;
+    spawn_watch("discord links", watched, move || {
+@@ -1008,6 +1038,7 @@ fn claim_links() -> Result<(), Error> {
+ fn claim_startup() -> Result<(), Error> {
+    let launcher = installed_launcher()?.display().to_string();
+    let launcher_lower = launcher.to_lowercase();
++   let loader = loader_arg();
+    let phoenix = phoenix_exe()?;
+    let watched = open_key(RUN_KEY, KEY_NOTIFY)?;
+    spawn_watch("discord startup", watched, move || {
+@@ -1022,7 +1053,7 @@ fn claim_startup() -> Result<(), Error> {
+          } else if let Some(args) =
+             lower.find(&phoenix).and_then(|at| command.get(at + phoenix.len()..))
+          {
+-            let rerouted = format!("\"{launcher}\"{}", args.trim_start_matches('"'));
++            let rerouted = format!("\"{launcher}\"{loader}{}", args.trim_start_matches('"'));
+             write_value(RUN_KEY, &name, Some(&rerouted))?;
+          }
+       }
+@@ -1827,3 +1858,17 @@ mod toast {
+       })
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::quoted_loader;
++
++   #[test]
++   fn saved_commands_keep_the_loader() {
++      assert_eq!(
++         quoted_loader(r#""\\?\C:\a b\phoenix.dll" --"#).as_deref(),
++         Some(r#" "C:\a b\phoenix.dll""#)
++      );
++      assert_eq!(quoted_loader("--"), None);
++   }
++}
