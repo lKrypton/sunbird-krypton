@@ -1,5 +1,31 @@
+diff --git a/crates/inject/src/channel.rs b/crates/inject/src/channel.rs
+index 33f49075..21b3e34d 100644
+--- a/crates/inject/src/channel.rs
++++ b/crates/inject/src/channel.rs
+@@ -4,7 +4,9 @@
+ //!
+ //! Discord's updater unpacks each build into `<root>\phoenix-<version>` beside
+ //! `<root>\Update.exe`, and Phoenix keeps that install's data in
+-//! `<root>\phoenix` (it sets `LIBDISCORD_DATA_DIR` there when unset).
++//! `<root>\phoenix` (it sets `LIBDISCORD_DATA_DIR` there when unset). Since
++//! 2.0.101652 the data is `<root>-PhoenixData` beside the install, and Discord
++//! removes the old `<root>\phoenix` link to it.
+ 
+ use std::path::{
+    Path,
+@@ -35,5 +37,9 @@ pub fn root(build: &Path) -> Option<&Path> {
+ 
+ /// Phoenix's data folder for `build`, the parent of Sunbird's home.
+ pub fn data_dir(build: &Path) -> Option<PathBuf> {
+-   root(build).map(|root| root.join("phoenix"))
++   let root = root(build)?;
++   let mut moved = root.as_os_str().to_owned();
++   moved.push("-PhoenixData");
++   let moved = PathBuf::from(moved);
++   Some(if moved.is_dir() { moved } else { root.join("phoenix") })
+ }
 diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
-index 12cb0c9..30b5e54 100644
+index 12cb0c9d..30b5e54b 100644
 --- a/crates/runtime-desktop/src/accessories.rs
 +++ b/crates/runtime-desktop/src/accessories.rs
 @@ -119,6 +119,8 @@ pub struct RenderedAccessory {
@@ -36,10 +62,10 @@ index 12cb0c9..30b5e54 100644
     }
  }
 diff --git a/crates/runtime-desktop/src/edge_scroll.rs b/crates/runtime-desktop/src/edge_scroll.rs
-index 3978ce4..5d6e29e 100644
+index c320057b..18f2492f 100644
 --- a/crates/runtime-desktop/src/edge_scroll.rs
 +++ b/crates/runtime-desktop/src/edge_scroll.rs
-@@ -49,6 +49,7 @@ struct Edges {
+@@ -48,6 +48,7 @@ struct Edges {
  }
  
  static EDGES: OnceLock<Edges> = OnceLock::new();
@@ -47,7 +73,7 @@ index 3978ce4..5d6e29e 100644
  
  pub fn install(ix: &crate::located::LazyIndex<'_>) {
     let handle = crate::located::get("scroll::scroll_handle", || {
-@@ -57,6 +58,9 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+@@ -56,6 +57,9 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
     let moves = crate::located::get("scroll::mouse_move", || {
        phoenix_sigs::locate::scroll::mouse_move(ix)
     });
@@ -57,7 +83,7 @@ index 3978ce4..5d6e29e 100644
     match (handle, moves) {
        (Ok(handle), Ok(moves)) => {
           if let Some(left) = moves.left {
-@@ -73,6 +77,40 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+@@ -72,6 +76,36 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
     }
  }
  
@@ -67,14 +93,10 @@ index 3978ce4..5d6e29e 100644
 +   let (Some(moves), Some(interactivity)) = (MOVES.get(), crate::modal::interactivity(div)) else {
 +      return false;
 +   };
-+   // SAFETY: `interactivity` is the div's live `Interactivity`, and `push` is
-+   // Discord's own `Vec<Box<dyn ..>>::push` for its mouse-move listeners.
++   // SAFETY: `interactivity` is the div's live `Interactivity`, and `push` was
++   // located for its mouse-move listeners.
 +   unsafe {
-+      std::mem::transmute::<usize, PushFn>(moves.push)(
-+         interactivity.add(moves.listeners).cast::<c_void>(),
-+         data,
-+         vtbl,
-+      );
++      crate::gpui::push_listener(moves.push, interactivity.add(moves.listeners).cast::<c_void>(), data, vtbl);
 +   }
 +   true
 +}
@@ -99,10 +121,10 @@ index 3978ce4..5d6e29e 100644
  const EDGE: f32 = 24.0;
  /// Scroll speed in pixels per second: the slowest at the edge, how much
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 3f9fb1e..854f5fa 100644
+index cb58a12c..3517465f 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -1840,6 +1840,11 @@ pub fn push_raw_button(mut parent: RawDiv, mut btn: RawButton) -> RawDiv {
+@@ -1949,6 +1949,11 @@ pub fn push_raw_button(mut parent: RawDiv, mut btn: RawButton) -> RawDiv {
  }
  
  /// `div` laid out as a flex row.
@@ -114,7 +136,7 @@ index 3f9fb1e..854f5fa 100644
  pub fn flex(div: RawDiv) -> Option<RawDiv> {
     Some(chain(SYMBOLS.get()?.div_flex, div))
  }
-@@ -2084,6 +2089,8 @@ pub struct Piece {
+@@ -2207,6 +2212,8 @@ pub struct Piece {
     pub text:  String,
     pub color: Option<u32>,
     pub icons: Vec<Icon>,
@@ -123,7 +145,7 @@ index 3f9fb1e..854f5fa 100644
  }
  
  /// An icon a plugin rendered: asset paths from [`crate::icons::register`], one
-@@ -2545,6 +2552,9 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
+@@ -2667,6 +2674,9 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
              });
              b.push_any(&mut icons, &mut element);
           }
@@ -134,7 +156,7 @@ index 3f9fb1e..854f5fa 100644
        } else if !piece.text.is_empty()
           && let Some(line) = b.text_line_sized(
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 961b81e..6ff647b 100644
+index 0626e07a..83757a2f 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -40,10 +40,15 @@ use crate::{
@@ -153,7 +175,7 @@ index 961b81e..6ff647b 100644
  };
  
  /// `child_node(node, child) -> node`, `Rc<Node>` handles in and out.
-@@ -94,6 +99,18 @@ struct Nodes {
+@@ -98,6 +103,18 @@ struct Nodes {
     svg_color:  usize,
     /// Absent where [`header::node_text`] missed, so only icons are drawn.
     text:       Option<TextFns>,
@@ -172,7 +194,7 @@ index 961b81e..6ff647b 100644
  }
  
  struct TextFns {
-@@ -323,6 +340,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -368,6 +385,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
              push_svg:   std::mem::transmute::<usize, PushSvgFn>(svg.push),
              svg_color:  svg.color,
              text:       text_fns(ix),
@@ -180,7 +202,7 @@ index 961b81e..6ff647b 100644
           },
           slots: found.sites.iter().map(|site| site.slot).collect(),
        }
-@@ -376,6 +394,102 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
+@@ -439,6 +457,102 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
     }
  }
  
@@ -283,7 +305,7 @@ index 961b81e..6ff647b 100644
  /// Message id to author id, `0` while the lookup is pending or found nothing.
  static AUTHORS: LazyLock<RwLock<BoundedCache<u64>>> =
     LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
-@@ -624,6 +738,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+@@ -687,6 +801,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
        drawn,
        header_icon_size(&symbols.nodes),
        true,
@@ -291,7 +313,7 @@ index 961b81e..6ff647b 100644
     )
  }
  
-@@ -647,7 +762,7 @@ pub fn append_to_node(
+@@ -710,7 +825,7 @@ pub fn append_to_node(
     icon_size: f32,
  ) -> *mut c_void {
     SYMBOLS.get().map_or(node, |symbols| {
@@ -300,7 +322,7 @@ index 961b81e..6ff647b 100644
     })
  }
  
-@@ -663,6 +778,7 @@ fn append_drawn(
+@@ -726,6 +841,7 @@ fn append_drawn(
     drawn: Vec<RenderedAccessory>,
     icon_size: f32,
     pad_icons: bool,
@@ -308,7 +330,7 @@ index 961b81e..6ff647b 100644
  ) -> *mut c_void {
     // The name keeps its own gap, so only text right after other text needs one.
     // SVG leaves keep none, so icons right after any text get a space first.
-@@ -699,18 +815,36 @@ fn append_drawn(
+@@ -762,18 +878,36 @@ fn append_drawn(
           _ => {
              after_text = false;
              after_icons = !item.icons.is_empty();
@@ -357,7 +379,7 @@ index 961b81e..6ff647b 100644
           },
        };
        if node.is_null() {
-@@ -945,7 +1079,7 @@ pub mod arm64 {
+@@ -1016,7 +1150,7 @@ pub mod arm64 {
        icon_size: f32,
     ) -> *mut c_void {
        SYMBOLS.get().map_or(node, |symbols| {
@@ -367,7 +389,7 @@ index 961b81e..6ff647b 100644
     }
  
 diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
-index 450995f..a100624 100644
+index 450995f3..a1006248 100644
 --- a/crates/runtime-desktop/src/holds.rs
 +++ b/crates/runtime-desktop/src/holds.rs
 @@ -61,6 +61,7 @@ pub enum Hold {
@@ -415,7 +437,7 @@ index 450995f..a100624 100644
     super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
     call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
-index c0ed609..a269594 100644
+index c0ed6092..a269594c 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
 +++ b/crates/runtime-desktop/src/js/mod.rs
 @@ -79,6 +79,8 @@ pub struct Desktop<'js> {
@@ -436,7 +458,7 @@ index c0ed609..a269594 100644
  
     holds::forget(name);
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index ba31669..b7a1fb7 100644
+index ba316699..b7a1fb7f 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -106,6 +106,11 @@ use crate::{
@@ -624,10 +646,10 @@ index ba31669..b7a1fb7 100644
     ui.set(
        "addServerTooltip",
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 3726be4..e65985e 100644
+index 1305cc9a..9ee24f04 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -111,7 +111,9 @@ mod channel;
+@@ -113,7 +113,9 @@ mod channel;
  mod version_info;
  mod views;
  #[cfg(any(x86_desktop, arm64_desktop))]
@@ -637,20 +659,20 @@ index 3726be4..e65985e 100644
  #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
  
  use std::{
-@@ -541,6 +543,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -546,6 +548,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
     feature("gif_paste", || gif_paste::install(&image, &ix));
     #[cfg(any(x86_desktop, arm64_desktop))]
     feature("voice_join", || voice_join::install(&image, &ix));
 +   #[cfg(all(windows, x86_desktop))]
 +   feature("voice_names", || voice_names::install(&image, &ix));
     feature("stream", || stream::install(&image, &ix));
+    feature("codecs", || codecs::install(&image, &ix));
     #[cfg(all(target_os = "linux", x86_desktop))]
-    feature("wheel", || wheel::install(&image, &ix));
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index ead4eaf..f84362d 100644
+index b7eede69..e846b27c 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -421,6 +421,11 @@ pub static HEADER_TEXT: Locator<locate::header::NodeText> =
+@@ -425,6 +425,11 @@ pub static HEADER_TEXT: Locator<locate::header::NodeText> =
        locate::header::node_text(ix, &HEADER.get(ix)?)
     });
  #[cfg(x86_desktop)]
@@ -662,7 +684,7 @@ index ead4eaf..f84362d 100644
  pub static NAME_STYLE: Locator<locate::header::NameStyle> =
     Locator::new("header::name_style", |ix| {
        locate::header::name_style(ix, &HEADER.get(ix)?)
-@@ -509,6 +514,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+@@ -513,6 +518,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
        &HEADER_TEXT,
        #[cfg(x86_desktop)]
        &NAME_STYLE,
@@ -672,10 +694,10 @@ index ead4eaf..f84362d 100644
        &FOLDER_GRID,
     ];
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index e265e0b..e29e48a 100644
+index b11f369e..8a2c168d 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -2464,6 +2464,75 @@ unsafe fn ensure_field_entity(
+@@ -2494,6 +2494,75 @@ unsafe fn ensure_field_entity(
     Some(ent)
  }
  
@@ -751,7 +773,7 @@ index e265e0b..e29e48a 100644
  /// The live `FieldState` behind `entity`, or null.
  unsafe fn field_ptr(app: *mut c_void, entity: &RawEntity) -> *mut c_void {
     let Some(tf) = FIELD_SYM.get() else {
-@@ -2819,6 +2888,12 @@ unsafe extern "C" fn overlay_render_detour(
+@@ -2849,6 +2918,12 @@ unsafe extern "C" fn overlay_render_detour(
                 push_overlay(sret, notices);
              }
           });
@@ -765,7 +787,7 @@ index e265e0b..e29e48a 100644
     });
     out
 diff --git a/crates/runtime-desktop/src/read_state.rs b/crates/runtime-desktop/src/read_state.rs
-index 19b06f6..5d6e60e 100644
+index 19b06f64..5d6e60e5 100644
 --- a/crates/runtime-desktop/src/read_state.rs
 +++ b/crates/runtime-desktop/src/read_state.rs
 @@ -77,6 +77,37 @@ pub unsafe fn observe_workspace(cx: *const c_void) {
@@ -807,7 +829,7 @@ index 19b06f6..5d6e60e 100644
  /// acks them the way the menu row does, and returns once Discord's ack went
  /// through.
 diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
-index 94f66ae..b261de9 100644
+index 94f66aeb..b261de90 100644
 --- a/crates/runtime-desktop/src/recovery.rs
 +++ b/crates/runtime-desktop/src/recovery.rs
 @@ -58,16 +58,13 @@ fn run() {
@@ -832,7 +854,7 @@ index 94f66ae..b261de9 100644
        );
        return;
 diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
-index 5a7b718..f78eabb 100644
+index 5a7b718d..f78eabb9 100644
 --- a/crates/runtime-desktop/src/redraw.rs
 +++ b/crates/runtime-desktop/src/redraw.rs
 @@ -29,6 +29,13 @@ pub struct EntityId {
@@ -851,7 +873,7 @@ index 5a7b718..f78eabb 100644
     Messages,
 diff --git a/crates/runtime-desktop/src/voice_card.rs b/crates/runtime-desktop/src/voice_card.rs
 new file mode 100644
-index 0000000..179174c
+index 00000000..179174c6
 --- /dev/null
 +++ b/crates/runtime-desktop/src/voice_card.rs
 @@ -0,0 +1,993 @@
@@ -1849,7 +1871,7 @@ index 0000000..179174c
 +   }
 +}
 diff --git a/crates/runtime-desktop/src/voice_join.rs b/crates/runtime-desktop/src/voice_join.rs
-index 1854526..14f0a9f 100644
+index 1854526e..14f0a9f5 100644
 --- a/crates/runtime-desktop/src/voice_join.rs
 +++ b/crates/runtime-desktop/src/voice_join.rs
 @@ -4,12 +4,15 @@
@@ -1906,10 +1928,10 @@ index 1854526..14f0a9f 100644
  }
 diff --git a/crates/runtime-desktop/src/voice_names.rs b/crates/runtime-desktop/src/voice_names.rs
 new file mode 100644
-index 0000000..5b2ece6
+index 00000000..7a686a90
 --- /dev/null
 +++ b/crates/runtime-desktop/src/voice_names.rs
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,417 @@
 +//! Names in voice channel rows in the member's role color
 +//! (`phoenix.ui.colorVoiceNames`), as chat and the member list draw them.
 +//!
@@ -1917,7 +1939,9 @@ index 0000000..5b2ece6
 +//! ([`voice_name`]). The name's leaf is hooked to ask for it through Discord's
 +//! own lookup and conversion, so its role color setting and contrast apply,
 +//! and the leaf's one text color call then sets it. While the person speaks,
-+//! the color leans toward the one Discord would have used.
++//! the color leans toward the one Discord would have used. Where the leaf
++//! hands the name to an inner function that colors it only while the person
++//! speaks, that call gets the role color and is told the person speaks.
 +
 +use std::{
 +   cell::Cell,
@@ -1927,13 +1951,17 @@ index 0000000..5b2ece6
 +      OnceLock,
 +      atomic::{
 +         AtomicBool,
++         AtomicUsize,
 +         Ordering,
 +      },
 +   },
 +};
 +
 +use phoenix_hook::image::Image;
-+use phoenix_sigs::locate::voice_name;
++use phoenix_sigs::locate::voice_name::{
++   self,
++   Paint,
++};
 +
 +use crate::gpui::argb_to_hsla;
 +
@@ -1971,7 +1999,8 @@ index 0000000..5b2ece6
 +
 +struct Symbols {
 +   leaf:     LeafFn,
-+   text:     TextFn,
++   /// Absent where the inner function sets the color itself.
++   text:     Option<TextFn>,
 +   store_of: StoreFn,
 +   read:     ReadFn,
 +   release:  ReleaseFn,
@@ -1986,6 +2015,10 @@ index 0000000..5b2ece6
 +
 +static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
 +static WHEN: OnceLock<WhenFn> = OnceLock::new();
++/// The inner function [`args_detour`] goes on to.
++static INNER: AtomicUsize = AtomicUsize::new(0);
++/// The inner function's `speaking` and `rgba` argument numbers.
++static ARGS: OnceLock<(usize, usize)> = OnceLock::new();
 +static READY: AtomicBool = AtomicBool::new(false);
 +static ON: AtomicBool = AtomicBool::new(false);
 +
@@ -2003,14 +2036,36 @@ index 0000000..5b2ece6
 +         return;
 +      },
 +   };
-+   // SAFETY: runs before Discord's threads, with the call's own ABI. Without a
-+   // color, the detour only forwards.
-+   let Some(when) = (unsafe {
-+      crate::hook_call::<WhenFn>(image, found.when, when_detour as *const () as usize, "voice names")
-+   }) else {
-+      return;
++   let text = match found.paint {
++      Paint::When { site, text } => {
++         // SAFETY: runs before Discord's threads, with the call's own ABI.
++         // Without a color, the detour only forwards.
++         let Some(when) = (unsafe {
++            crate::hook_call::<WhenFn>(image, site, when_detour as *const () as usize, "voice names")
++         }) else {
++            return;
++         };
++         let _ = WHEN.set(when);
++         // SAFETY: the locator read the setter's arguments off `when`.
++         Some(unsafe { std::mem::transmute::<usize, TextFn>(text) })
++      },
++      Paint::Args { site, speaking, rgba } => {
++         if speaking < 4 || rgba < 4 {
++            log::warn!("voice names: the color is passed in registers");
++            return;
++         }
++         let _ = ARGS.set((speaking, rgba));
++         // SAFETY: as above; the detour keeps every argument register and
++         // jumps on with the stack as it found it.
++         let Some(inner) = (unsafe {
++            crate::hook_call::<usize>(image, site, args_detour as *const () as usize, "voice names")
++         }) else {
++            return;
++         };
++         INNER.store(inner, Ordering::Release);
++         None
++      },
 +   };
-+   let _ = WHEN.set(when);
 +   // SAFETY: as above, with the leaf's four pointer arguments.
 +   let Some(leaf) = (unsafe {
 +      crate::hook::<LeafFn>(image, found.leaf, leaf_detour as *const () as usize, "voice names")
@@ -2021,7 +2076,7 @@ index 0000000..5b2ece6
 +   let symbols = unsafe {
 +      Symbols {
 +         leaf,
-+         text: std::mem::transmute::<usize, TextFn>(found.text),
++         text,
 +         store_of: std::mem::transmute::<usize, StoreFn>(found.store_of),
 +         read: std::mem::transmute::<usize, ReadFn>(found.read),
 +         release: std::mem::transmute::<usize, ReleaseFn>(found.release),
@@ -2081,7 +2136,7 @@ index 0000000..5b2ece6
 +   speaking: u8,
 +   rgba: *const u32,
 +) -> *mut c_void {
-+   if let (Some(color), Some(symbols)) = (COLOR.get(), SYMBOLS.get()) {
++   if let (Some(color), Some(text)) = (COLOR.get(), SYMBOLS.get().and_then(|symbols| symbols.text)) {
 +      let color = if speaking == 0 {
 +         color
 +      } else {
@@ -2089,10 +2144,61 @@ index 0000000..5b2ece6
 +         toward(color, unsafe { rgba.read() })
 +      };
 +      // SAFETY: the setter `when` calls, with the div it was handed to move.
-+      return unsafe { (symbols.text)(out, div, &raw const color) };
++      return unsafe { text(out, div, &raw const color) };
 +   }
 +   // SAFETY: forwards the call's own arguments.
 +   unsafe { (WHEN.wait())(out, div, speaking, rgba) }
++}
++
++/// Stands in for the inner function: hands its stack arguments to
++/// [`paint_args`], then jumps on to it with every register as it came.
++#[unsafe(naked)]
++unsafe extern "C" fn args_detour() {
++   std::arch::naked_asm!(
++      "push rcx",
++      "push rdx",
++      "push r8",
++      "push r9",
++      // Home space, keeping the stack 16-byte aligned.
++      "sub rsp, 40",
++      // The fifth argument: 72 bytes pushed above, then the return address
++      // and the caller's home space.
++      "lea rcx, [rsp + 112]",
++      "call {paint}",
++      "add rsp, 40",
++      "pop r9",
++      "pop r8",
++      "pop rdx",
++      "pop rcx",
++      "jmp qword ptr [rip + {inner}]",
++      paint = sym paint_args,
++      inner = sym INNER,
++   );
++}
++
++/// Tells the inner function the person speaks, in their role color, leaning
++/// toward Discord's while they really do.
++///
++/// # Safety
++///
++/// `stack` is the inner function's fifth argument, the rest after it.
++unsafe extern "C" fn paint_args(stack: *mut u64) {
++   let (Some(color), Some(&(speaking, rgba))) = (COLOR.get(), ARGS.get()) else {
++      return;
++   };
++   // SAFETY: the locator read these as the call's `bool` and `u32` stack
++   // arguments, each in a slot of its own.
++   unsafe {
++      let speaking = stack.add(speaking - 4).cast::<u8>();
++      let rgba = stack.add(rgba - 4).cast::<u32>();
++      let color = if speaking.read() == 0 {
++         color
++      } else {
++         toward(color, rgba.read())
++      };
++      speaking.write(1);
++      rgba.write(hsla_to_rgba(color));
++   }
 +}
 +
 +/// The color Discord gives the captured person's name in the captured guild,
@@ -2166,6 +2272,26 @@ index 0000000..5b2ece6
 +   [h, s, (target - l).mul_add(SPEAKING, l), a]
 +}
 +
++/// `color` as `0xRRGGBBAA`.
++fn hsla_to_rgba([h, s, l, a]: Hsla) -> u32 {
++   let chroma = (1.0 - 2.0f32.mul_add(l, -1.0).abs()) * s;
++   let sector = h.rem_euclid(1.0) * 6.0;
++   let x = chroma * (1.0 - (sector % 2.0 - 1.0).abs());
++   #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a sector of six")]
++   let (r, g, b) = match sector as u32 {
++      0 => (chroma, x, 0.0),
++      1 => (x, chroma, 0.0),
++      2 => (0.0, chroma, x),
++      3 => (0.0, x, chroma),
++      4 => (x, 0.0, chroma),
++      _ => (chroma, 0.0, x),
++   };
++   let low = l - chroma / 2.0;
++   #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to a byte")]
++   let byte = |part: f32| (part.clamp(0.0, 1.0) * 255.0).round() as u32;
++   byte(r + low) << 24 | byte(g + low) << 16 | byte(b + low) << 8 | byte(a)
++}
++
 +/// The color as bits to mix into a cache key.
 +fn key(color: Hsla) -> u64 {
 +   color.iter().fold(0, |key: u64, part| {
@@ -2185,6 +2311,14 @@ index 0000000..5b2ece6
 +      assert!(l > blue[2] && l < 1.0);
 +      let [.., dark, _] = toward(blue, 0x0000_00FF);
 +      assert!(dark < blue[2]);
++   }
++
++   #[test]
++   fn rgba_round_trips() {
++      for argb in [0xFF34_98DB, 0xFFE7_4C3C, 0xFF2E_CC71, 0xFFFF_FFFF, 0xFF00_0000, 0xFF9B_59B6] {
++         let rgba = hsla_to_rgba(argb_to_hsla(argb));
++         assert_eq!(rgba.rotate_right(8), argb, "{argb:08x} came back as {rgba:08x}");
++      }
 +   }
 +
 +   #[test]
@@ -2216,10 +2350,10 @@ index 0000000..5b2ece6
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 25a10ed..d73f456 100644
+index 5898b28c..dd5c0732 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1773,6 +1773,9 @@ declare namespace Phoenix {
+@@ -1774,6 +1774,9 @@ declare namespace Phoenix {
      /// Unlocks Go Live's Nitro and boost tiers (HD, 1080p, 1440p, Source, 60 FPS) until the
      /// returned function runs. A no-op on mobile and where the checks could not be hooked.
      unlockStreamQuality?(): Remover;
@@ -2230,10 +2364,10 @@ index 25a10ed..d73f456 100644
      /// way Discord's member list toggle hides members. The width the user dragged it to comes
      /// back on restore. Available on Desktop Phoenix builds with a recognized sidebar.
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 721ec37..c15c42b 100644
+index 4b6921f7..434e9729 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -113,6 +113,8 @@ pub mod views;
+@@ -116,6 +116,8 @@ pub mod views;
  #[cfg(desktop_locators)]
  pub mod voice_join;
  #[cfg(desktop_locators)]
@@ -2242,7 +2376,7 @@ index 721ec37..c15c42b 100644
  pub mod titlebar;
  #[cfg(desktop_locators)]
  pub mod tokio;
-@@ -690,6 +692,19 @@ pub const LOCATORS: &[Locator] = &[
+@@ -693,6 +695,19 @@ pub const LOCATORS: &[Locator] = &[
        },
     },
     #[cfg(desktop_locators)]
@@ -2262,7 +2396,7 @@ index 721ec37..c15c42b 100644
     Locator {
        name:     "composer gift",
        families: DESKTOP,
-@@ -804,6 +819,17 @@ pub const LOCATORS: &[Locator] = &[
+@@ -816,6 +831,17 @@ pub const LOCATORS: &[Locator] = &[
        },
     },
     #[cfg(desktop_locators)]
@@ -2281,10 +2415,10 @@ index 721ec37..c15c42b 100644
        name:     "stay after forward",
        families: DESKTOP,
 diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
-index 087bccc..63fc09b 100644
+index d0a6ad86..fcec57b0 100644
 --- a/crates/sigs/src/locate/header.rs
 +++ b/crates/sigs/src/locate/header.rs
-@@ -953,6 +953,115 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
+@@ -1074,6 +1074,115 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
     Ok(NodeText { new, color, push })
  }
  
@@ -2320,8 +2454,8 @@ index 087bccc..63fc09b 100644
 +   let push_child = child_node.call(0)?;
 +   let mut head = child_node.flat_steps();
 +   head.truncate(HEAD);
-+   let kind = passed_kind(ix, &head, push_child.start, kind_arg)
-+      .ok_or("child_node passes no node kind")?;
++   // 101652 builds inline the node kind into child_node itself.
++   let kind = passed_kind(ix, &head, push_child.start, kind_arg).unwrap_or(header.child_node);
 +   let mut votes = std::collections::HashMap::<NodeWrap, usize>::new();
 +   for make_mut in ix.func(kind)?.calls() {
 +      let Ok(callee) = ix.func(make_mut) else {
@@ -2400,18 +2534,77 @@ index 087bccc..63fc09b 100644
  /// Whether node kinds `first` and `second` are copies of one function. arm64
  /// copies outline different instructions, so there they match when they
  /// make the same calls before returning.
+diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
+index f8641d0f..e1d6ddfa 100644
+--- a/crates/sigs/src/locate/rows.rs
++++ b/crates/sigs/src/locate/rows.rs
+@@ -45,8 +45,8 @@ const NAME_STYLE: u64 = 19;
+ /// How many steps before a call its arguments are set.
+ const NEAR: usize = 12;
+ /// How far from formatting `member-{}-{}` a row loads the id, which 101557
+-/// hashes into the element id first.
+-const ID_REACH: usize = 32;
++/// hashes into the element id first, and 101652 inline.
++const ID_REACH: usize = 80;
+ const CALL_REACH: usize = 40;
+ const CHILD_REACH: usize = 400;
+ const ENV_REACH: isize = 0x80;
+diff --git a/crates/sigs/src/locate/settings.rs b/crates/sigs/src/locate/settings.rs
+index 18643101..683c7558 100644
+--- a/crates/sigs/src/locate/settings.rs
++++ b/crates/sigs/src/locate/settings.rs
+@@ -1622,18 +1622,26 @@ pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
+    const CALLERS: usize = 4;
+    const REPEATS: usize = 50;
+ 
+-   let mut found = Vec::new();
+-   for func in ix.source("ops/settings.rs") {
+-      if func.callers().len() < CALLERS {
+-         continue;
+-      }
+-      let mut counts = HashMap::<usize, usize>::new();
+-      for (_, callee) in func.calls_at() {
+-         *counts.entry(callee).or_default() += 1;
+-      }
+-      if counts.values().copied().max().unwrap_or(0) >= REPEATS {
+-         found.push(func.start);
++   let setters = |funcs: Funcs<'_>| {
++      let mut found = Vec::new();
++      for func in funcs {
++         if func.callers().len() < CALLERS {
++            continue;
++         }
++         let mut counts = HashMap::<usize, usize>::new();
++         for (_, callee) in func.calls_at() {
++            *counts.entry(callee).or_default() += 1;
++         }
++         if counts.values().copied().max().unwrap_or(0) >= REPEATS {
++            found.push(func.start);
++         }
+       }
++      found
++   };
++   let mut found = setters(ix.source("ops/settings.rs"));
++   // 2.0.101652 keeps no panic location in it: it still names every setting.
++   if found.is_empty() {
++      found = setters(ix.literal(b"appearance.client_theme_settings"));
+    }
+    let setter = one("user settings setter", &found)?;
+    Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Scalar, Arg::Ptr])
 diff --git a/crates/sigs/src/locate/voice_name.rs b/crates/sigs/src/locate/voice_name.rs
 new file mode 100644
-index 0000000..1524ada
+index 00000000..8344fda5
 --- /dev/null
 +++ b/crates/sigs/src/locate/voice_name.rs
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,504 @@
 +//! A person's name in a voice channel's rows, and Discord's own lookup of a
 +//! member's role color, which those rows never ask for.
 +//!
 +//! The row hands the name to a leaf closure `(out, &captures, window, app)`,
 +//! which looks the name up by the guild and user it captured and, while the
 +//! person speaks, sets the text color with `when(out, div, speaking, &rgba)`.
++//! 2.0.101652 splits the leaf: it reads its captures and hands them to an
++//! inner function, which colors the name only while the person speaks.
 +
 +use std::collections::HashMap;
 +
@@ -2453,10 +2646,8 @@ index 0000000..1524ada
 +   pub store:    usize,
 +   /// `store_of(&handle) -> &Store`.
 +   pub store_of: usize,
-+   /// The leaf's call of `when(out, div, speaking, &rgba) -> out`.
-+   pub when:     usize,
-+   /// `text_color(out, div, &Hsla) -> out`.
-+   pub text:     usize,
++   /// How the leaf colors the name.
++   pub paint:    Paint,
 +   /// `read(&mut guard, &Store, &Location)`, the guard's first word pointing
 +   /// [`VoiceName::value`] bytes before the value.
 +   pub read:     usize,
@@ -2469,6 +2660,22 @@ index 0000000..1524ada
 +   /// `tint(&mut Option<Hsla>, tag, rgb, app)`, `None` where the user has role
 +   /// colors off names.
 +   pub tint:     usize,
++}
++
++/// Where the name gets its color.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub enum Paint {
++   /// The leaf's call of `when(out, div, speaking, &rgba) -> out`, and the
++   /// `text_color(out, div, &Hsla) -> out` it ends in.
++   When { site: usize, text: usize },
++   /// The leaf's call of the inner function, which sets the color only while
++   /// its `bool` stack argument `speaking` is set, from its `u32` stack
++   /// argument `rgba`. Both are argument numbers, counted from zero.
++   Args {
++      site:     usize,
++      speaking: usize,
++      rgba:     usize,
++   },
 +}
 +
 +/// What a register or stack slot holds, as far as a straight walk can tell.
@@ -2507,6 +2714,22 @@ index 0000000..1524ada
 +   args:   [Held; 5],
 +   /// What the slot the fourth argument points at holds.
 +   fourth: Held,
++   /// Arguments five to twelve, on the stack.
++   stacked: [Held; 8],
++   /// The stack byte last compared with zero since the previous call.
++   tested: Option<isize>,
++}
++
++impl Call {
++   fn arg(&self, n: usize) -> Held {
++      if n < 4 { self.args[n] } else { self.stacked.get(n - 4).copied().unwrap_or_default() }
++   }
++}
++
++/// The argument number of the incoming stack argument at `at` from entry.
++fn stack_arg(at: isize) -> Option<usize> {
++   let at = usize::try_from(at).ok()?;
++   (at >= 0x28 && at % 8 == 0).then(|| (at - 8) / 8)
 +}
 +
 +/// The direct calls of `steps` in order.
@@ -2522,6 +2745,7 @@ index 0000000..1524ada
 +   regs[sp] = Held::Stack(0);
 +   let mut slots = HashMap::<isize, Held>::new();
 +   let mut found = Vec::new();
++   let mut tested = None;
 +   for step in steps {
 +      let before = regs;
 +      let of = |reg: Reg| before[usize::from(reg)];
@@ -2549,6 +2773,16 @@ index 0000000..1524ada
 +               _ => Held::Unknown,
 +            };
 +         },
++         Op::CmpMem {
++            base,
++            offset,
++            size: 1,
++            value: 0,
++         } => {
++            if let Held::Stack(at) = of(base) {
++               tested = Some(at + offset);
++            }
++         },
 +         Op::Store {
 +            value,
 +            base,
@@ -2573,11 +2807,16 @@ index 0000000..1524ada
 +            // Win64 callers keep 32 bytes of home space under the fifth.
 +            let fifth = if let Held::Stack(at) = before[sp] { slot(at + 0x20) } else { Held::Unknown };
 +            let fourth = if let Held::Stack(at) = at(3) { slot(at) } else { Held::Unknown };
++            let stacked = std::array::from_fn(|n| {
++               if let Held::Stack(at) = before[sp] { slot(at + 0x20 + 8 * n.cast_signed()) } else { Held::Unknown }
++            });
 +            found.push(Call {
 +               site: step.at,
 +               callee,
 +               args: [at(0), at(1), at(2), at(3), fifth],
 +               fourth,
++               stacked,
++               tested: tested.take(),
 +            });
 +            // The callee may write what it was pointed at.
 +            for n in 0..4 {
@@ -2608,6 +2847,14 @@ index 0000000..1524ada
 +   found
 +}
 +
++/// How the leaf hands the guild and user to the name lookup.
++enum Ids {
++   /// Read off its captures at these offsets.
++   Captured { guild: isize, user: isize },
++   /// Passed in as these arguments of the inner function.
++   Passed { guild: usize, user: usize },
++}
++
 +/// Locates [`VoiceName`] on Windows x86-64.
 +pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
 +   if ix.isa != (Isa::X86_64 { win64: true }) {
@@ -2615,34 +2862,88 @@ index 0000000..1524ada
 +   }
 +   let calls_of = |func: &Func<'_>| calls(ix.isa, &func.steps());
 +
-+   let leaf = ix
++   let named = ix
 +      .literal(LEAF[0])
 +      .and(&ix.literal(LEAF[1]))
 +      .one("voice name leaf")?;
-+   let drawn = calls_of(&leaf);
-+   let (named, store_of, guild, user) = drawn
++   let drawn = calls_of(&named);
++   let ids = |args: &[Held]| {
++      match *args {
++         [Held::Field(1, tag, 8), Held::Field(1, id, 8), Held::Field(1, user, 8)] if id == tag + 8 => {
++            Some(Ids::Captured { guild: tag, user })
++         },
++         [Held::Arg(tag, 0), Held::Arg(id, 0), Held::Arg(user, 0)] if id == tag + 1 && user != tag && user != id => {
++            Some(Ids::Passed { guild: tag, user })
++         },
++         _ => None,
++      }
++   };
++   let (at, store_of, looked) = drawn
 +      .iter()
 +      .enumerate()
 +      .find_map(|(index, call)| {
-+         match call.args {
-+            [
-+               Held::Stack(_),
-+               Held::Returned(store_of, 0),
-+               Held::Field(1, tag, 8),
-+               Held::Field(1, id, 8),
-+               Held::Field(1, user, 8),
-+            ] if id == tag + 8 => Some((index, store_of, tag, user)),
++         match call.args[..2] {
++            [Held::Stack(_), Held::Returned(store_of, 0)] => Some((index, store_of, ids(&call.args[2..])?)),
 +            _ => None,
 +         }
 +      })
 +      .ok_or("the voice name leaf looks no name up")?;
-+   let store = drawn[..named]
++   let handle = drawn[..at]
 +      .iter()
 +      .rev()
 +      .find(|call| call.callee == store_of)
-+      .and_then(|call| if let Held::Arg(1, at) = call.args[0] { Some(at) } else { None })
-+      .ok_or("the voice name's store does not come from its captures")?;
++      .map(|call| call.args[0])
++      .ok_or("the voice name has no store")?;
 +
++   let (leaf, guild, user, store, paint) = match looked {
++      Ids::Captured { guild, user } => {
++         let Held::Arg(1, store) = handle else {
++            return Err("the voice name's store does not come from its captures".to_owned());
++         };
++         (named.start, guild, user, store, when(ix, &drawn)?)
++      },
++      Ids::Passed { guild, user } => {
++         let Held::Slot(handle, 0) = handle else {
++            return Err("the voice name's store is not handed in".to_owned());
++         };
++         let handle = stack_arg(handle).ok_or("the voice name's store is not a stack argument")?;
++         let outer = named.callers().one("voice name leaf caller")?;
++         let mut sites = calls_of(&outer).into_iter().filter(|call| call.callee == named.start);
++         let (Some(site), None) = (sites.next(), sites.next()) else {
++            return Err("the voice name leaf calls its inner name more than once".to_owned());
++         };
++         let (Some(Ids::Captured { guild, user }), Held::Arg(1, store)) =
++            (ids(&[site.arg(guild), site.arg(guild + 1), site.arg(user)]), site.arg(handle))
++         else {
++            return Err("the voice name leaf passes no captures on".to_owned());
++         };
++         (outer.start, guild, user, store, args_paint(ix, &drawn, site.site)?)
++      },
++   };
++
++   let row = ix.literal(ROW).one("voice row")?;
++   let (read, location, release) = borrow(ix, &calls_of(&row), store_of)?;
++   let (role, tint) = role_color(ix)?;
++
++   let offset = |at: isize| usize::try_from(at).map_err(|_| "a negative captures offset".to_owned());
++   Ok(VoiceName {
++      leaf,
++      guild: offset(guild)?,
++      user: offset(user)?,
++      store: offset(store)?,
++      store_of,
++      paint,
++      read,
++      location,
++      value: offset(VALUE)?,
++      release,
++      role,
++      tint,
++   })
++}
++
++/// [`Paint::When`]: the leaf's one call handing on a captured `u32` color.
++fn when(ix: &Index<'_>, drawn: &[Call]) -> Found<Paint> {
 +   let mut colored = drawn.iter().filter(|call| {
 +      matches!(call.args[..4], [
 +         Held::Stack(_),
@@ -2654,28 +2955,34 @@ index 0000000..1524ada
 +   let (Some(when), None) = (colored.next(), colored.next()) else {
 +      return Err("the voice name leaf has no one speaking color".to_owned());
 +   };
-+   let text = text_color(ix, when.callee)?;
-+
-+   let row = ix.literal(ROW).one("voice row")?;
-+   let (read, location, release) = borrow(ix, &calls_of(&row), store_of)?;
-+   let (role, tint) = role_color(ix)?;
-+
-+   let offset = |at: isize| usize::try_from(at).map_err(|_| "a negative captures offset".to_owned());
-+   Ok(VoiceName {
-+      leaf: leaf.start,
-+      guild: offset(guild)?,
-+      user: offset(user)?,
-+      store: offset(store)?,
-+      store_of,
-+      when: when.site,
-+      text,
-+      read,
-+      location,
-+      value: offset(VALUE)?,
-+      release,
-+      role,
-+      tint,
++   Ok(Paint::When {
++      site: when.site,
++      text: text_color(ix, when.callee)?,
 +   })
++}
++
++/// [`Paint::Args`]: the inner function's one call, after testing a stack
++/// `bool`, of a setter taking a stack `u32` and converting it for the text
++/// color setter.
++fn args_paint(ix: &Index<'_>, drawn: &[Call], site: usize) -> Found<Paint> {
++   let mut tinted = drawn.iter().filter_map(|call| {
++      let speaking = stack_arg(call.tested?)?;
++      let Held::Slot(at, 0) = call.args[2] else {
++         return None;
++      };
++      let rgba = stack_arg(at)?;
++      matches!(call.args[..2], [Held::Stack(_), Held::Stack(_)]).then_some((call, speaking, rgba))
++   });
++   let (Some((call, speaking, rgba)), None) = (tinted.next(), tinted.next()) else {
++      return Err("the voice name has no one speaking color".to_owned());
++   };
++   let sets = calls(ix.isa, &ix.func(call.callee)?.steps()).last().is_some_and(|call| {
++      matches!(call.args[..3], [Held::Arg(0, 0), Held::Stack(_), Held::Stack(_)])
++   });
++   if !sets {
++      return Err("the voice name's color setter hands no color on".to_owned());
++   }
++   Ok(Paint::Args { site, speaking, rgba })
 +}
 +
 +/// `text_color(out, div, &Hsla)`, the last thing `when` reaches: `when` tests
@@ -2795,7 +3102,7 @@ index 0000000..1524ada
 +   Ok((role, tint))
 +}
 diff --git a/crates/ui-desktop/src/windows.rs b/crates/ui-desktop/src/windows.rs
-index 09c7f51..8d79c58 100644
+index 09c7f51b..8d79c58f 100644
 --- a/crates/ui-desktop/src/windows.rs
 +++ b/crates/ui-desktop/src/windows.rs
 @@ -977,11 +977,37 @@ fn launcher() -> Option<PathBuf> {

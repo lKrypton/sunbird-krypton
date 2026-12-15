@@ -70,7 +70,7 @@ Bu Discord'un resmî bir şeyi değil. Discord'un kuralları istemciyi değişti
 
 ## Kaynak ve lisans
 
-[Sunbird](https://github.com/sunbird-tools/sunbird) 0.8.2 üzerine kuruludur (EUPL-1.2). Değiştirdiğimiz yerler [kaynak/](kaynak) klasöründe, kodun tamamı her sürümün yanında `kaynak-kod.zip` olarak durur.
+[Sunbird](https://github.com/sunbird-tools/sunbird) 0.8.4 üzerine kuruludur (EUPL-1.2). Değiştirdiğimiz yerler [kaynak/](kaynak) klasöründe, kodun tamamı her sürümün yanında `kaynak-kod.zip` olarak durur.
 
 `eklentiler/` içindeki `.js` dosyaları GPL-3.0. Bir kısmı [Vencord](https://github.com/Vendicated/Vencord) ve [hoangvu12/sunbird-plugins](https://github.com/hoangvu12/sunbird-plugins) eklentilerinden uyarlandı, yazarları dosyaların başında. `.wasm` dosyaları Sunbird'ün kendi kataloğundan, EUPL-1.2 ([kaynak](https://github.com/sunbird-tools/plugins)).
 

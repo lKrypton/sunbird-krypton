@@ -5,7 +5,7 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 $ad = 'Discord+'
-$surum = '1.0.0'
+$surum = '1.0.1'
 $yerel = $env:LOCALAPPDATA
 $kok = "$yerel\SunbirdKrypton"
 $dll = "$kok\phoenix.dll"
@@ -28,7 +28,9 @@ function Stop-Setup($yazi) { Write-Host "`n  $yazi`n" -ForegroundColor Yellow; e
 function Get-DiscordHome {
   foreach ($d in 'Discord', 'DiscordPTB', 'DiscordCanary', 'DiscordDevelopment') {
     if ((Test-Path "$yerel\$d\Update.exe") -and (Test-Path "$yerel\$d\phoenix-*\discord_media.exe")) {
-      [pscustomobject]@{ Kok = "$yerel\$d"; Ev = "$yerel\$d\phoenix\sunbird" }
+      # Discord 2.0.101652'den beri verisi $d-PhoenixData'da, eski phoenix klasorunu siliyor
+      $ev = if (Test-Path "$yerel\$d-PhoenixData") { "$yerel\$d-PhoenixData\sunbird" } else { "$yerel\$d\phoenix\sunbird" }
+      [pscustomobject]@{ Kok = "$yerel\$d"; Ev = $ev }
     }
   }
   if (Test-Path "$yerel\DiscordPhoenix\app\discord_media.exe") {
