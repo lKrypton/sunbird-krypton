@@ -5,7 +5,7 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 $ad = 'Discord+'
-$surum = '1.0.1'
+$surum = '1.1.0'
 $yerel = $env:LOCALAPPDATA
 $kok = "$yerel\SunbirdKrypton"
 $dll = "$kok\phoenix.dll"
@@ -64,6 +64,22 @@ function New-Link($yol, $simge) {
   $l.Save()
 }
 
+# Resmi Sunbird'u acan kisayollar Discord'u bizim eklentiler olmadan acar: bizimkine cevir, kaldirinca geri al
+function Update-SunbirdLinks([switch]$Geri) {
+  $resmi = "$yerel\Sunbird\sunbird.exe"
+  $sh = New-Object -ComObject WScript.Shell
+  foreach ($f in Get-ChildItem $menu, $masa -Filter *.lnk -ErrorAction SilentlyContinue) {
+    $l = $sh.CreateShortcut($f.FullName)
+    if ($Geri) {
+      if ($l.TargetPath -ne $acici -or $f.BaseName -eq $ad) { continue }
+      if (Test-Path $resmi) { $l.TargetPath = $resmi; $l.Arguments = ''; $l.WorkingDirectory = "$yerel\Sunbird"; $l.Save() }
+      else { Remove-Item $f.FullName }
+    } elseif ($l.TargetPath -eq $resmi -and $l.Arguments -notmatch '--no-runtime') {
+      $l.TargetPath = $acici; $l.Arguments = "`"$dll`""; $l.WorkingDirectory = $kok; $l.Save()
+    }
+  }
+}
+
 # Discord'un kendi "bilgisayarla basla" ayari acik mi
 function Test-DiscordStartup {
   if (-not (Get-ItemProperty $run -Name Discord -ErrorAction SilentlyContinue)) { return $false }
@@ -97,6 +113,7 @@ function Remove-All {
   }
   if (-not $resmi) { Remove-Item "$yerel\Sunbird" -Recurse -Force -ErrorAction SilentlyContinue }
   Remove-Item "$menu\$ad.lnk", "$masa\$ad.lnk" -ErrorAction SilentlyContinue
+  Update-SunbirdLinks -Geri
   Remove-Item $listeKaydi -Recurse -ErrorAction SilentlyContinue
   Remove-Item $kok -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -175,6 +192,7 @@ Write-Step 'Kısayollar yapılıyor...'
 $simge = "$($evler[0].Kok)\app.ico", "$($evler[0].Kok)\Discord.exe" | Where-Object { Test-Path $_ } | Select-Object -First 1
 New-Link "$menu\$ad.lnk" $simge
 New-Link "$masa\$ad.lnk" $simge
+Update-SunbirdLinks
 if ($basla) {
   # Discord bilgisayarla basliyorsa artik bu surum baslasin
   Set-DiscordStartup 3

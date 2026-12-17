@@ -1,31 +1,5 @@
-diff --git a/crates/inject/src/channel.rs b/crates/inject/src/channel.rs
-index 33f49075..21b3e34d 100644
---- a/crates/inject/src/channel.rs
-+++ b/crates/inject/src/channel.rs
-@@ -4,7 +4,9 @@
- //!
- //! Discord's updater unpacks each build into `<root>\phoenix-<version>` beside
- //! `<root>\Update.exe`, and Phoenix keeps that install's data in
--//! `<root>\phoenix` (it sets `LIBDISCORD_DATA_DIR` there when unset).
-+//! `<root>\phoenix` (it sets `LIBDISCORD_DATA_DIR` there when unset). Since
-+//! 2.0.101652 the data is `<root>-PhoenixData` beside the install, and Discord
-+//! removes the old `<root>\phoenix` link to it.
- 
- use std::path::{
-    Path,
-@@ -35,5 +37,9 @@ pub fn root(build: &Path) -> Option<&Path> {
- 
- /// Phoenix's data folder for `build`, the parent of Sunbird's home.
- pub fn data_dir(build: &Path) -> Option<PathBuf> {
--   root(build).map(|root| root.join("phoenix"))
-+   let root = root(build)?;
-+   let mut moved = root.as_os_str().to_owned();
-+   moved.push("-PhoenixData");
-+   let moved = PathBuf::from(moved);
-+   Some(if moved.is_dir() { moved } else { root.join("phoenix") })
- }
 diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
-index 12cb0c9d..30b5e54b 100644
+index 06e92daf..327e894c 100644
 --- a/crates/runtime-desktop/src/accessories.rs
 +++ b/crates/runtime-desktop/src/accessories.rs
 @@ -119,6 +119,8 @@ pub struct RenderedAccessory {
@@ -121,10 +95,10 @@ index c320057b..18f2492f 100644
  const EDGE: f32 = 24.0;
  /// Scroll speed in pixels per second: the slowest at the edge, how much
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index cb58a12c..3517465f 100644
+index bf80e1a5..e686260a 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -1949,6 +1949,11 @@ pub fn push_raw_button(mut parent: RawDiv, mut btn: RawButton) -> RawDiv {
+@@ -2043,6 +2043,11 @@ pub fn push_raw_button(mut parent: RawDiv, mut btn: RawButton) -> RawDiv {
  }
  
  /// `div` laid out as a flex row.
@@ -136,7 +110,7 @@ index cb58a12c..3517465f 100644
  pub fn flex(div: RawDiv) -> Option<RawDiv> {
     Some(chain(SYMBOLS.get()?.div_flex, div))
  }
-@@ -2207,6 +2212,8 @@ pub struct Piece {
+@@ -2321,6 +2326,8 @@ pub struct Piece {
     pub text:  String,
     pub color: Option<u32>,
     pub icons: Vec<Icon>,
@@ -145,7 +119,7 @@ index cb58a12c..3517465f 100644
  }
  
  /// An icon a plugin rendered: asset paths from [`crate::icons::register`], one
-@@ -2667,6 +2674,9 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
+@@ -2781,6 +2788,9 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
              });
              b.push_any(&mut icons, &mut element);
           }
@@ -156,7 +130,7 @@ index cb58a12c..3517465f 100644
        } else if !piece.text.is_empty()
           && let Some(line) = b.text_line_sized(
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 0626e07a..83757a2f 100644
+index 72b64825..7ff071f5 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -40,10 +40,15 @@ use crate::{
@@ -322,7 +296,7 @@ index 0626e07a..83757a2f 100644
     })
  }
  
-@@ -726,6 +841,7 @@ fn append_drawn(
+@@ -727,6 +842,7 @@ fn append_drawn(
     drawn: Vec<RenderedAccessory>,
     icon_size: f32,
     pad_icons: bool,
@@ -330,7 +304,7 @@ index 0626e07a..83757a2f 100644
  ) -> *mut c_void {
     // The name keeps its own gap, so only text right after other text needs one.
     // SVG leaves keep none, so icons right after any text get a space first.
-@@ -762,18 +878,36 @@ fn append_drawn(
+@@ -763,18 +879,36 @@ fn append_drawn(
           _ => {
              after_text = false;
              after_icons = !item.icons.is_empty();
@@ -379,7 +353,7 @@ index 0626e07a..83757a2f 100644
           },
        };
        if node.is_null() {
-@@ -1016,7 +1150,7 @@ pub mod arm64 {
+@@ -1017,7 +1151,7 @@ pub mod arm64 {
        icon_size: f32,
     ) -> *mut c_void {
        SYMBOLS.get().map_or(node, |symbols| {
@@ -389,29 +363,29 @@ index 0626e07a..83757a2f 100644
     }
  
 diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
-index 450995f3..a1006248 100644
+index ca2d9100..ef5948bf 100644
 --- a/crates/runtime-desktop/src/holds.rs
 +++ b/crates/runtime-desktop/src/holds.rs
-@@ -61,6 +61,7 @@ pub enum Hold {
-    NoMessageFade,
-    CtrlEnterSend,
+@@ -68,6 +68,7 @@ pub enum Hold {
     GifPaste,
+    PlainFolders,
+    Folders(FolderAct),
 +   VoiceRoleColors,
  }
  
  struct Held {
-@@ -95,6 +96,7 @@ impl Hold {
-          Self::NoMessageFade => "message fade",
-          Self::CtrlEnterSend => "message box keys",
+@@ -106,6 +107,7 @@ impl Hold {
           Self::GifPaste => "GIF picker",
+          Self::PlainFolders => "server folders",
+          Self::Folders(_) => "server folder toggles",
 +         Self::VoiceRoleColors => "voice channel names",
        }
     }
  }
-@@ -157,6 +159,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
-       Hold::GifPaste => crate::gif_paste::ready(),
-       #[cfg(not(any(x86_desktop, arm64_desktop)))]
+@@ -171,6 +173,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
        Hold::GifPaste => false,
+       Hold::PlainFolders => folder_icons::plain_ready(),
+       Hold::Folders(_) => crate::folder_toggle::ready(),
 +      #[cfg(all(windows, x86_desktop))]
 +      Hold::VoiceRoleColors => crate::voice_names::ready(),
 +      #[cfg(not(all(windows, x86_desktop)))]
@@ -419,28 +393,28 @@ index 450995f3..a1006248 100644
        Hold::QuickReactions(_) => reactions::ready(),
        Hold::SoundVolume(_) => sound_volume::ready(),
        Hold::HiddenGift => composer::hide_gift(true),
-@@ -233,6 +239,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
-          | Hold::NativeTitlebar
-          | Hold::CtrlEnterSend
+@@ -251,6 +257,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
           | Hold::GifPaste
+          | Hold::PlainFolders
+          | Hold::Folders(_)
 +         | Hold::VoiceRoleColors
           | Hold::StreamQuality
+          | Hold::SpotifyPremium
           | Hold::SuperReactions
-          | Hold::HiddenCalls
-@@ -279,6 +286,8 @@ fn apply(held: &[Held]) {
-    crate::ctrl_enter::enable(held.iter().any(|entry| entry.hold == Hold::CtrlEnterSend));
-    #[cfg(any(x86_desktop, arm64_desktop))]
-    crate::gif_paste::enable(held.iter().any(|entry| entry.hold == Hold::GifPaste));
+@@ -303,6 +310,8 @@ fn apply(held: &[Held]) {
+       if let Hold::Folders(act) = entry.hold { Some(act) } else { None }
+    }));
+    folder_icons::show_plain(held.iter().any(|entry| entry.hold == Hold::PlainFolders));
 +   #[cfg(all(windows, x86_desktop))]
 +   crate::voice_names::enable(held.iter().any(|entry| entry.hold == Hold::VoiceRoleColors));
     stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
-    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
-    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
+    phoenix_runtime::discord::premium_spotify(
+       held.iter().any(|entry| entry.hold == Hold::SpotifyPremium),
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
-index c0ed6092..a269594c 100644
+index ebf544cb..017ef5d2 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
 +++ b/crates/runtime-desktop/src/js/mod.rs
-@@ -79,6 +79,8 @@ pub struct Desktop<'js> {
+@@ -143,6 +143,8 @@ pub struct Desktop<'js> {
     pub rail_buttons:     RefCell<Vec<(u64, String, Function<'js>)>>,
     /// `phoenix.ui.addShortcut` handlers by id and plugin.
     pub shortcuts:        RefCell<Vec<(u64, String, Shortcut, Function<'js>)>>,
@@ -449,7 +423,7 @@ index c0ed6092..a269594c 100644
     /// `phoenix.ui.addUserPanel` panels by id and plugin.
     pub user_panels:      RefCell<Vec<(u64, String)>>,
     /// The presses of those panels' buttons.
-@@ -205,6 +207,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+@@ -292,6 +294,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
        });
  
     ui::unload_user_panels(&registry, name);
@@ -458,10 +432,10 @@ index c0ed6092..a269594c 100644
  
     holds::forget(name);
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index ba316699..b7a1fb7f 100644
+index 65446103..86224940 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -106,6 +106,11 @@ use crate::{
+@@ -130,6 +130,11 @@ use crate::{
     },
     sticker,
     toolbar,
@@ -473,7 +447,7 @@ index ba316699..b7a1fb7f 100644
  };
  
  #[derive(Clone)]
-@@ -213,6 +218,7 @@ fn parse_rendered(
+@@ -237,6 +242,7 @@ fn parse_rendered(
           side: Side::Start,
           header: false,
           markup: None,
@@ -481,7 +455,7 @@ index ba316699..b7a1fb7f 100644
        });
     }
     if let Some(obj) = value.as_object() {
-@@ -253,6 +259,7 @@ fn parse_rendered(
+@@ -277,6 +283,7 @@ fn parse_rendered(
           side: Side::Start,
           header: false,
           markup,
@@ -489,7 +463,7 @@ index ba316699..b7a1fb7f 100644
        });
     }
     None
-@@ -464,9 +471,15 @@ fn evaluate_decorations_in_ctx<'js>(
+@@ -488,9 +495,15 @@ fn evaluate_decorations_in_ctx<'js>(
              // Member and message header rows draw only the SVG.
              let web: MayLoad<'_> = &|uri| web_image(ctx, &decoration.plugin, uri);
              let may_load = if place == Place::Channels { web } else { NO_IMAGES };
@@ -505,7 +479,7 @@ index ba316699..b7a1fb7f 100644
                    ..rendered
                 }
              }));
-@@ -535,6 +548,116 @@ pub fn render_server_tooltip(engine: &Engine, guild_id: u64) -> Vec<Vec<crate::g
+@@ -559,6 +572,116 @@ pub fn render_server_tooltip(engine: &Engine, guild_id: u64) -> Vec<Vec<crate::g
     engine.with(|ctx| evaluate_server_tooltips_in_ctx(&ctx, guild_id))
  }
  
@@ -622,7 +596,7 @@ index ba316699..b7a1fb7f 100644
  /// `addServerTooltip`: rows at the bottom of a server's tooltip.
  fn add_server_tooltip<'js>(
     ctx: &Ctx<'js>,
-@@ -2590,6 +2713,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -3620,6 +3743,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
     for (name, hold) in [
        ("unlockAvatarViewer", Hold::AvatarViewer),
        ("unlockStreamQuality", Hold::StreamQuality),
@@ -630,7 +604,7 @@ index ba316699..b7a1fb7f 100644
     ] {
        let owner = plugin.to_owned();
        ui.set(
-@@ -2616,6 +2740,14 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -3646,6 +3770,14 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
        )?;
     }
  
@@ -646,20 +620,20 @@ index ba316699..b7a1fb7f 100644
     ui.set(
        "addServerTooltip",
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 1305cc9a..9ee24f04 100644
+index 9408332b..379e88ef 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -113,7 +113,9 @@ mod channel;
- mod version_info;
- mod views;
+@@ -122,7 +122,9 @@ mod views;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+ mod voice;
  #[cfg(any(x86_desktop, arm64_desktop))]
 +mod voice_card;
  mod voice_join;
 +#[cfg(all(windows, x86_desktop))] mod voice_names;
  #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
+ #[cfg(all(target_os = "linux", x86_desktop))] mod window_track;
  
- use std::{
-@@ -546,6 +548,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -603,6 +605,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
     feature("gif_paste", || gif_paste::install(&image, &ix));
     #[cfg(any(x86_desktop, arm64_desktop))]
     feature("voice_join", || voice_join::install(&image, &ix));
@@ -669,10 +643,10 @@ index 1305cc9a..9ee24f04 100644
     feature("codecs", || codecs::install(&image, &ix));
     #[cfg(all(target_os = "linux", x86_desktop))]
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index b7eede69..e846b27c 100644
+index fe9cb571..56abbbc5 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -425,6 +425,11 @@ pub static HEADER_TEXT: Locator<locate::header::NodeText> =
+@@ -450,6 +450,11 @@ pub static HEADER_TEXT: Locator<locate::header::NodeText> =
        locate::header::node_text(ix, &HEADER.get(ix)?)
     });
  #[cfg(x86_desktop)]
@@ -684,7 +658,7 @@ index b7eede69..e846b27c 100644
  pub static NAME_STYLE: Locator<locate::header::NameStyle> =
     Locator::new("header::name_style", |ix| {
        locate::header::name_style(ix, &HEADER.get(ix)?)
-@@ -513,6 +518,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+@@ -561,6 +566,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
        &HEADER_TEXT,
        #[cfg(x86_desktop)]
        &NAME_STYLE,
@@ -692,12 +666,12 @@ index b7eede69..e846b27c 100644
 +      &NODE_WRAP,
        // Reads the server list entry's body, which `server_list` hooks.
        &FOLDER_GRID,
-    ];
+       &FOLDER_OPEN,
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index b11f369e..8a2c168d 100644
+index d2eac330..64a52c21 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -2494,6 +2494,75 @@ unsafe fn ensure_field_entity(
+@@ -3139,6 +3139,75 @@ unsafe fn ensure_field_entity(
     Some(ent)
  }
  
@@ -773,7 +747,7 @@ index b11f369e..8a2c168d 100644
  /// The live `FieldState` behind `entity`, or null.
  unsafe fn field_ptr(app: *mut c_void, entity: &RawEntity) -> *mut c_void {
     let Some(tf) = FIELD_SYM.get() else {
-@@ -2849,6 +2918,12 @@ unsafe extern "C" fn overlay_render_detour(
+@@ -3533,6 +3602,12 @@ unsafe extern "C" fn overlay_render_detour(
                 push_overlay(sret, notices);
              }
           });
@@ -854,7 +828,7 @@ index 94f66aeb..b261de90 100644
        );
        return;
 diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
-index 5a7b718d..f78eabb9 100644
+index b5b97962..f42c552c 100644
 --- a/crates/runtime-desktop/src/redraw.rs
 +++ b/crates/runtime-desktop/src/redraw.rs
 @@ -29,6 +29,13 @@ pub struct EntityId {
@@ -2350,10 +2324,10 @@ index 00000000..7a686a90
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 5898b28c..dd5c0732 100644
+index 7595185c..f2d5607c 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1774,6 +1774,9 @@ declare namespace Phoenix {
+@@ -2012,6 +2012,9 @@ declare namespace Phoenix {
      /// Unlocks Go Live's Nitro and boost tiers (HD, 1080p, 1440p, Source, 60 FPS) until the
      /// returned function runs. A no-op on mobile and where the checks could not be hooked.
      unlockStreamQuality?(): Remover;
@@ -2364,10 +2338,10 @@ index 5898b28c..dd5c0732 100644
      /// way Discord's member list toggle hides members. The width the user dragged it to comes
      /// back on restore. Available on Desktop Phoenix builds with a recognized sidebar.
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 4b6921f7..434e9729 100644
+index 2ac26223..adfc90bb 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -116,6 +116,8 @@ pub mod views;
+@@ -122,6 +122,8 @@ pub mod voice_controls;
  #[cfg(desktop_locators)]
  pub mod voice_join;
  #[cfg(desktop_locators)]
@@ -2376,7 +2350,7 @@ index 4b6921f7..434e9729 100644
  pub mod titlebar;
  #[cfg(desktop_locators)]
  pub mod tokio;
-@@ -693,6 +695,19 @@ pub const LOCATORS: &[Locator] = &[
+@@ -706,6 +708,19 @@ pub const LOCATORS: &[Locator] = &[
        },
     },
     #[cfg(desktop_locators)]
@@ -2396,7 +2370,7 @@ index 4b6921f7..434e9729 100644
     Locator {
        name:     "composer gift",
        families: DESKTOP,
-@@ -816,6 +831,17 @@ pub const LOCATORS: &[Locator] = &[
+@@ -862,6 +877,17 @@ pub const LOCATORS: &[Locator] = &[
        },
     },
     #[cfg(desktop_locators)]
@@ -3102,10 +3076,10 @@ index 00000000..8344fda5
 +   Ok((role, tint))
 +}
 diff --git a/crates/ui-desktop/src/windows.rs b/crates/ui-desktop/src/windows.rs
-index 09c7f51b..8d79c58f 100644
+index 3c9de881..43b2ec95 100644
 --- a/crates/ui-desktop/src/windows.rs
 +++ b/crates/ui-desktop/src/windows.rs
-@@ -977,11 +977,37 @@ fn launcher() -> Option<PathBuf> {
+@@ -981,11 +981,37 @@ fn launcher() -> Option<PathBuf> {
     })
  }
  
@@ -3145,7 +3119,7 @@ index 09c7f51b..8d79c58f 100644
     };
     write_units(RUN_KEY, RUN_VALUE, command.as_deref())
  }
-@@ -991,7 +1017,11 @@ fn set_autostart(mode: Autostart) -> Result<(), Error> {
+@@ -995,7 +1021,11 @@ fn set_autostart(mode: Autostart) -> Result<(), Error> {
  /// is closed would open it without Sunbird. Registrations naming another exe,
  /// like the Electron client's, stay untouched.
  fn claim_links() -> Result<(), Error> {
@@ -3158,7 +3132,7 @@ index 09c7f51b..8d79c58f 100644
     let phoenix = phoenix_exe()?;
     let watched = open_key(PROTOCOL_KEY, KEY_NOTIFY)?;
     spawn_watch("discord links", watched, move || {
-@@ -1008,6 +1038,7 @@ fn claim_links() -> Result<(), Error> {
+@@ -1012,6 +1042,7 @@ fn claim_links() -> Result<(), Error> {
  fn claim_startup() -> Result<(), Error> {
     let launcher = installed_launcher()?.display().to_string();
     let launcher_lower = launcher.to_lowercase();
@@ -3166,7 +3140,7 @@ index 09c7f51b..8d79c58f 100644
     let phoenix = phoenix_exe()?;
     let watched = open_key(RUN_KEY, KEY_NOTIFY)?;
     spawn_watch("discord startup", watched, move || {
-@@ -1022,7 +1053,7 @@ fn claim_startup() -> Result<(), Error> {
+@@ -1026,7 +1057,7 @@ fn claim_startup() -> Result<(), Error> {
           } else if let Some(args) =
              lower.find(&phoenix).and_then(|at| command.get(at + phoenix.len()..))
           {
@@ -3175,7 +3149,7 @@ index 09c7f51b..8d79c58f 100644
              write_value(RUN_KEY, &name, Some(&rerouted))?;
           }
        }
-@@ -1827,3 +1858,17 @@ mod toast {
+@@ -1860,3 +1891,17 @@ mod toast {
        })
     }
  }
